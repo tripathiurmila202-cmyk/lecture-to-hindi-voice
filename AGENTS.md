@@ -28,3 +28,11 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## Project rules
+- Translation runs only on the server (`src/lib/translate.server.ts`, called through `translateChunk`), one piece per request, and the browser sends pieces one after another. Why: one short request per piece cannot hit the request timeout.
+- Piece size comes from `CHUNK_SIZE` in `src/lib/chunking.ts`; never translate a whole lecture in one call. Why: owner's rule against timeouts.
+- Supadata is called from the server (`fetchTranscript`) with the visitor's own key passed per call and never stored or logged server-side. Why: avoids browser cross-origin failures while the key stays on the device.
+- Hindi voice uses the device voice via `HindiSpeaker` in `src/lib/speech.ts`; the YouTube player stays muted and its clock drives which piece is spoken. Why: free, unlimited voice-over that stays in step with the video.
+- Lectures and the API key live in localStorage (`src/lib/saved.ts`), read only in effects or handlers. Why: owner asked for on-device storage; SSR has no localStorage.
+- All visible text goes through `src/lib/i18n.tsx` with an English and a Hindi string. Why: the app is bilingual.
