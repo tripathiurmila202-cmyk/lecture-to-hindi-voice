@@ -147,7 +147,7 @@ export type DubResult = { url: string; error: null } | { url: null; error: "need
 
 const TTS_MODELS = ["gemini-2.5-flash-preview-tts", "gemini-2.5-flash-tts"];
 
-async function geminiSpeech(text: string, voice: string, geminiKey: string): Promise<Uint8Array | DubResult["error"]> {
+async function geminiSpeech(text: string, voice: string, geminiKey: string): Promise<Uint8Array | NonNullable<DubResult["error"]>> {
   for (const model of TTS_MODELS) {
     const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
       method: "POST",
