@@ -21,13 +21,23 @@ export function speechSupported(): boolean {
   return typeof window !== "undefined" && "speechSynthesis" in window;
 }
 
+/** The device's voices for a language such as "hi-IN", best match first. */
+export function voicesFor(bcp: string): SpeechSynthesisVoice[] {
+  if (!speechSupported()) return [];
+  const want = bcp.toLowerCase();
+  const base = want.split("-")[0] ?? want;
+  const norm = (v: SpeechSynthesisVoice) => v.lang.replace("_", "-").toLowerCase();
+  const all = window.speechSynthesis.getVoices().filter((v) => norm(v).split("-")[0] === base);
+  return [...all.filter((v) => norm(v) === want), ...all.filter((v) => norm(v) !== want)];
+}
+
+function pickVoice(bcp: string, voiceURI: string): SpeechSynthesisVoice | null {
+  const list = voicesFor(bcp);
+  return list.find((v) => v.voiceURI === voiceURI) ?? list[0] ?? null;
+}
+
 function hindiVoice(): SpeechSynthesisVoice | null {
-  const voices = window.speechSynthesis.getVoices();
-  return (
-    voices.find((v) => v.lang.replace("_", "-").toLowerCase() === "hi-in") ??
-    voices.find((v) => v.lang.toLowerCase().startsWith("hi")) ??
-    null
-  );
+  return pickVoice("hi-IN", "");
 }
 
 export function hasHindiVoice(): boolean {
@@ -48,6 +58,9 @@ export class HindiSpeaker {
   private current: SpeechSynthesisUtterance | null = null;
   speaking = false;
   rate = 1;
+  /** Language and device voice to speak with; Hindi with the default voice unless changed. */
+  lang = "hi-IN";
+  voiceURI = "";
 
   /** Speaks the text, replacing anything being spoken, and calls onDone when it finishes. */
   speak(text: string, onDone?: () => void) {
@@ -69,8 +82,8 @@ export class HindiSpeaker {
         return;
       }
       const u = new SpeechSynthesisUtterance(part);
-      u.lang = "hi-IN";
-      const voice = hindiVoice();
+      u.lang = this.lang;
+      const voice = pickVoice(this.lang, this.voiceURI);
       if (voice) u.voice = voice;
       u.rate = this.rate;
       u.onend = () => next(i + 1);

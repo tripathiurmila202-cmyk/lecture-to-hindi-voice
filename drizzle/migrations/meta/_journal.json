@@ -1,0 +1,20 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1796547451234,
+      "tag": "0000_accounts_library_and_translation_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796547566566,
+      "tag": "0001_avatar_file_access",
+      "breakpoints": true
+    }
+  ]
+}

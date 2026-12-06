@@ -8,6 +8,9 @@ export interface YTPlayer {
   playVideo(): void;
   pauseVideo(): void;
   mute(): void;
+  unMute(): void;
+  setVolume(v: number): void;
+  setPlaybackRate(r: number): void;
   destroy(): void;
 }
 
