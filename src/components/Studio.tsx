@@ -148,7 +148,7 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
         id: `${s.videoKey}-${s.lang}`,
         title: `${title} · ${language(s.lang).native}`,
         source: s.source.type === "youtube" ? "youtube" : "video",
-        url,
+        ...(url ? { url } : {}),
         createdAt: metaRef.current.createdAt,
         original: list.map((c) => c.text).join("\n\n"),
         hindi: done.map((c) => c.out).join("\n\n"),
@@ -216,7 +216,7 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
       const res = await dub({
         data: { videoKey: s.videoKey, lang: s.lang, voice: choice.premiumVoice, idx: i, geminiKey: storedGeminiKey() },
       });
-      if (res.url) return res.url;
+      if (res.error === null) return res.url;
       if (run === runRef.current) setVoiceNote(VOICE_ERRORS[res.error] ?? "voiceFailed");
       return null;
     }, device);
@@ -502,7 +502,7 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
           data: { videoKey: s.videoKey, lang: s.lang, voice: voice.premiumVoice, idx: i, geminiKey: storedGeminiKey() },
         });
         if (run !== runRef.current) return;
-        if (!res.url) return setVoiceNote(VOICE_ERRORS[res.error] ?? "voiceFailed");
+        if (res.error !== null) return setVoiceNote(VOICE_ERRORS[res.error] ?? "voiceFailed");
         const audio = await fetch(res.url);
         if (!audio.ok) return setVoiceNote("voiceFailed");
         files.push(await audio.arrayBuffer());

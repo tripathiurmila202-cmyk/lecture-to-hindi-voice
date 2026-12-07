@@ -79,7 +79,7 @@ export function VoiceSettings({ lang, choice, onChange }: Props) {
     setLoadingVoice(voice);
     try {
       const res = await preview({ data: { lang, voice, geminiKey: storedGeminiKey() } });
-      if (res.url) {
+      if (res.error === null) {
         audio.src = res.url;
         await audio.play().catch(() => undefined);
       } else setNote(VOICE_ERRORS[res.error] ?? "voiceFailed");

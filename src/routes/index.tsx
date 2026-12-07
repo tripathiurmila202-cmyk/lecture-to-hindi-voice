@@ -5,9 +5,12 @@ import { ApiKeyBar } from "@/components/ApiKeyBar";
 import { MicLecture } from "@/components/MicLecture";
 import { SavedLectures } from "@/components/SavedLectures";
 import { TextLecture } from "@/components/TextLecture";
-import { YoutubeLecture } from "@/components/YoutubeLecture";
+import { AppHeader } from "@/components/AppHeader";
+import { Studio, type StudioPreset } from "@/components/Studio";
+import { supabase } from "@/integrations/supabase/client";
+import { useAuth } from "@/lib/auth";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { LangProvider, useLang } from "@/lib/i18n";
+import { useLang } from "@/lib/i18n";
 import { loadLectures, removeLecture, upsertLecture, type SavedLecture } from "@/lib/saved";
 import { hasHindiVoice, speechSupported } from "@/lib/speech";
 
@@ -26,19 +29,16 @@ export const Route = createFileRoute("/")({
       { name: "twitter:card", content: "summary_large_image" },
     ],
   }),
-  component: Index,
+  validateSearch: (s: Record<string, unknown>): { item?: string } =>
+    typeof s["item"] === "string" ? { item: s["item"] } : {},
+  component: Home,
 });
 
-function Index() {
-  return (
-    <LangProvider>
-      <Home />
-    </LangProvider>
-  );
-}
-
 function Home() {
-  const { t, lang, setLang } = useLang();
+  const { t } = useLang();
+  const { item } = Route.useSearch();
+  const { user } = useAuth();
+  const [preset, setPreset] = useState<StudioPreset | null>(null);
   const [lectures, setLectures] = useState<SavedLecture[]>([]);
   const [full, setFull] = useState(false);
   const [voiceMissing, setVoiceMissing] = useState(false);
@@ -53,6 +53,31 @@ function Home() {
     return () => window.speechSynthesis.removeEventListener("voiceschanged", check);
   }, []);
 
+  // Opening an item from My Library fills the studio with it.
+  useEffect(() => {
+    if (!item || !user) return;
+    let off = false;
+    void supabase
+      .from("library_items")
+      .select("kind, source, url, storage_path, title, target_lang")
+      .eq("id", item)
+      .maybeSingle()
+      .then(({ data }) => {
+        if (off || !data) return;
+        setPreset({
+          kind: data.kind === "short" ? "short" : "video",
+          source: data.source === "upload" ? "upload" : data.source === "link" ? "link" : "youtube",
+          url: data.url,
+          storagePath: data.storage_path,
+          title: data.title,
+          lang: data.target_lang,
+        });
+      });
+    return () => {
+      off = true;
+    };
+  }, [item, user]);
+
   const save = useCallback((lecture: SavedLecture) => {
     const list = upsertLecture(lecture);
     if (list) setLectures(list);
@@ -60,7 +85,7 @@ function Home() {
   }, []);
 
   const tabs = [
-    { value: "youtube", label: t("tabYoutube"), Icon: Youtube },
+    { value: "youtube", label: t("tabStudio"), Icon: Youtube },
     { value: "text", label: t("tabText"), Icon: FileText },
     { value: "mic", label: t("tabMic"), Icon: Mic },
   ] as const;
@@ -68,30 +93,7 @@ function Home() {
   return (
     <div className="min-h-screen bg-background">
       <main className="mx-auto w-full max-w-2xl space-y-5 px-4 pt-5 pb-16">
-        <header className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3 border-b-2 border-accent pb-4">
-          <div className="min-w-0">
-            <h1 className="font-display text-4xl leading-tight">
-              VidyaVani <span lang="hi" className="text-accent-strong">विद्यावाणी</span>
-            </h1>
-            <p className="mt-1 text-sm text-muted-foreground">{t("tagline")}</p>
-            <p className="mt-1 text-xs font-medium text-success">{t("free")}</p>
-          </div>
-          <div role="group" aria-label="Language / भाषा" className="flex shrink-0 overflow-hidden rounded-full border bg-card text-sm">
-            {(["en", "hi"] as const).map((code) => (
-              <button
-                key={code}
-                type="button"
-                aria-pressed={lang === code}
-                onClick={() => setLang(code)}
-                className={`px-3 py-1.5 font-medium transition-colors ${
-                  lang === code ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                {code === "en" ? "English" : "हिंदी"}
-              </button>
-            ))}
-          </div>
-        </header>
+        <AppHeader />
 
         <ApiKeyBar />
 
@@ -114,7 +116,7 @@ function Home() {
           </TabsList>
           <div className="rounded-2xl border bg-card/60 p-3 sm:p-4">
             <TabsContent value="youtube" className="mt-0">
-              <YoutubeLecture onSave={save} />
+              <Studio onSave={save} preset={preset} />
             </TabsContent>
             <TabsContent value="text" className="mt-0">
               <TextLecture onSave={save} />

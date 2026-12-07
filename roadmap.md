@@ -1,14 +1,12 @@
 # Roadmap
-Done (behind the scenes, not yet visible in the app):
-- [x] Accounts switched on: email/password and Google; profile storage for name and photo
-- [x] Storage for uploads, library items and the shared cache of scripts and generated audio
-- [x] Server logic: script fetch for links and uploads, translation into 16 languages, premium Gemini voice audio with caching
+Built and connected to the home screen (compiles; not yet tried in the running app):
+- [x] Sign-in / sign-up (email and Google), password reset, account button in the header
+- [x] My Library: videos, shorts, saved translations, profile name and photo
+- [x] Studio: upload or link, video/short, target language, original-sound toggle, speed, dual subtitles
+- [x] Voice settings: Free and Premium tabs, Gemini key field, "Listen Sample" on every voice
+- [x] Shared cache of scripts, translations and premium audio; download of dubbed audio (premium voices)
 
-Still to build:
-- [ ] Sign-in / sign-up screen, password reset, account control in the header
-- [ ] My Library dashboard (videos, shorts, saved translations, profile name and photo)
-- [ ] Studio screen: upload or link, video/short, target language, original-audio toggle
-- [ ] Voice settings: Free and Premium tabs, Gemini key field, "Listen Sample" on every voice
-- [ ] Dual subtitles, speed control, download dubbed audio
-- [ ] Hindi and English wording for all new screens
-- [ ] Test everything in the running app (premium voices need a real Gemini key; uploads need a Supadata key)
+Still open:
+- [ ] Try every flow in the running app: sign-up and Google sign-in, upload, library open/delete, premium voices (needs a real Gemini key), new videos (needs a Supadata key)
+- [ ] "Paste Lecture Text" and "Live Mic" still translate into Hindi only with the device voice
+- [ ] Download of the video with the dubbed voice mixed in (only audio download exists)
