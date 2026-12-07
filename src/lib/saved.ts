@@ -1,7 +1,7 @@
 export interface SavedLecture {
   id: string;
   title: string;
-  source: "youtube" | "text" | "mic";
+  source: "youtube" | "video" | "text" | "mic";
   url?: string;
   createdAt: number;
   original: string;

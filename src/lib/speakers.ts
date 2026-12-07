@@ -37,7 +37,7 @@ export class DeviceSpeaker implements Speaker {
 }
 
 // A moment of silence: playing it inside a tap lets phones play the dubbed audio later.
-const SILENCE = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAwF0AAIC7AAACABAAZGF0YQAAAAA=";
+export const SILENCE = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAwF0AAIC7AAACABAAZGF0YQAAAAA=";
 
 /** Premium voice: plays generated audio per piece, and uses the free voice for any piece that failed. */
 export class PremiumSpeaker implements Speaker {

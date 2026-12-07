@@ -1,0 +1,736 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Link } from "@tanstack/react-router";
+import { useServerFn } from "@tanstack/react-start";
+import { Download, Link2, Loader2, Play, Upload, Volume2 } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Progress } from "@/components/ui/progress";
+import { Switch } from "@/components/ui/switch";
+import { VOICE_ERRORS, VoiceSettings, storedGeminiKey } from "@/components/VoiceSettings";
+import { supabase } from "@/integrations/supabase/client";
+import { useAuth } from "@/lib/auth";
+import { youtubeId } from "@/lib/chunking";
+import { useLang, type StringKey } from "@/lib/i18n";
+import { LANGUAGES, language, type LangCode } from "@/lib/languages";
+import { createFilePlayer, createYouTubePlayer, type LecturePlayer } from "@/lib/players";
+import { API_KEY_STORAGE, type SavedLecture } from "@/lib/saved";
+import { DEFAULT_VOICE, loadVoiceChoice, saveVoiceChoice, type VoiceChoice } from "@/lib/settings";
+import { DeviceSpeaker, PremiumSpeaker, type Speaker } from "@/lib/speakers";
+import { unlockSpeech } from "@/lib/speech";
+import { dubPiece, loadTranslation, prepareLink, prepareUpload, translatePiece } from "@/lib/studio.functions";
+import { joinWavs } from "@/lib/wav";
+
+type Kind = "video" | "short";
+type Source =
+  | { type: "youtube"; videoId: string; url: string }
+  | { type: "link"; url: string }
+  | { type: "upload"; path: string; playUrl: string; title: string };
+
+interface Chunk {
+  text: string;
+  /** Seconds into the video; -1 until known. */
+  start: number;
+  /** The translation; null until it is ready. */
+  out: string | null;
+}
+
+interface Session {
+  run: number;
+  source: Source;
+  kind: Kind;
+  lang: LangCode;
+  videoKey: string;
+}
+
+/** A library item to load into the studio. */
+export interface StudioPreset {
+  kind: Kind;
+  source: "youtube" | "link" | "upload";
+  url: string | null;
+  storagePath: string | null;
+  title: string;
+  lang: string;
+}
+
+const SPEEDS = [0.75, 1, 1.25, 1.5] as const;
+const MAX_UPLOAD = 50 * 1024 * 1024;
+const PREPARE_ERRORS: Record<string, StringKey> = {
+  key: "errKey",
+  needKey: "needKey",
+  limit: "errLimit",
+  none: "errNone",
+  failed: "errFailed",
+};
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; preset: StudioPreset | null }) {
+  const { t, lang: uiLang } = useLang();
+  const { user } = useAuth();
+  const prepLink = useServerFn(prepareLink);
+  const prepUpload = useServerFn(prepareUpload);
+  const loadSaved = useServerFn(loadTranslation);
+  const translate = useServerFn(translatePiece);
+  const dub = useServerFn(dubPiece);
+
+  const [mode, setMode] = useState<"link" | "upload">("link");
+  const [link, setLink] = useState("");
+  const [file, setFile] = useState<File | null>(null);
+  const [stored, setStored] = useState<{ path: string; title: string; playUrl: string | null } | null>(null);
+  const [kind, setKind] = useState<Kind>("video");
+  const [target, setTarget] = useState<LangCode>("hi");
+  const [voice, setVoice] = useState<VoiceChoice>(DEFAULT_VOICE);
+  const [originalAudio, setOriginalAudio] = useState(false);
+  const [rate, setRate] = useState(1);
+
+  const [session, setSession] = useState<Session | null>(null);
+  const [chunks, setChunks] = useState<Chunk[]>([]);
+  const [busy, setBusy] = useState<"upload" | "fetch" | null>(null);
+  const [message, setMessage] = useState<StringKey | null>(null);
+  const [voiceNote, setVoiceNote] = useState<StringKey | null>(null);
+  const [cached, setCached] = useState(false);
+  const [stalled, setStalled] = useState(false);
+  const [active, setActive] = useState(-1);
+  const [holding, setHolding] = useState(false);
+  const [download, setDownload] = useState<{ done: number; total: number } | null>(null);
+
+  const mountRef = useRef<HTMLDivElement>(null);
+  const speakerRef = useRef<Speaker | null>(null);
+  const sessionRef = useRef<Session | null>(null);
+  const chunksRef = useRef<Chunk[]>([]);
+  const runRef = useRef(0);
+  const priorityRef = useRef(0);
+  const heldRef = useRef<"wait" | "speech" | null>(null);
+  const spokenRef = useRef(-1);
+  const speakingRef = useRef(-1);
+  const timedRef = useRef(true);
+  const metaRef = useRef({ createdAt: 0, title: "" });
+  const rateRef = useRef(1);
+  const audioRef = useRef(false);
+  const objectUrlRef = useRef<string | null>(null);
+  const userIdRef = useRef<string | undefined>(undefined);
+  userIdRef.current = user?.id;
+  const onSaveRef = useRef(onSave);
+  onSaveRef.current = onSave;
+  rateRef.current = rate;
+  audioRef.current = originalAudio;
+
+  useEffect(() => setVoice(loadVoiceChoice()), []);
+
+  useEffect(() => {
+    if (!preset) return;
+    setKind(preset.kind);
+    setTarget(language(preset.lang).code);
+    if (preset.source === "upload" && preset.storagePath) {
+      setMode("upload");
+      setFile(null);
+      setStored({ path: preset.storagePath, title: preset.title, playUrl: null });
+    } else {
+      setMode("link");
+      setLink(preset.url ?? "");
+    }
+  }, [preset]);
+
+  const setAll = useCallback((next: Chunk[]) => {
+    chunksRef.current = next;
+    setChunks(next);
+  }, []);
+
+  /** Keeps the lecture on this device and, for signed-in users, in My Library. */
+  const saveProgress = useCallback((toLibrary: boolean) => {
+    const s = sessionRef.current;
+    const list = chunksRef.current;
+    if (!s || !list.length) return;
+    const url = s.source.type === "upload" ? undefined : s.source.url;
+    const title = metaRef.current.title || (s.source.type === "upload" ? s.source.title : url) || "Video";
+    const done = list.filter((c) => c.out);
+    if (done.length) {
+      onSaveRef.current({
+        id: `${s.videoKey}-${s.lang}`,
+        title: `${title} · ${language(s.lang).native}`,
+        source: s.source.type === "youtube" ? "youtube" : "video",
+        url,
+        createdAt: metaRef.current.createdAt,
+        original: list.map((c) => c.text).join("\n\n"),
+        hindi: done.map((c) => c.out).join("\n\n"),
+      });
+    }
+    const userId = userIdRef.current;
+    if (!toLibrary || !userId) return;
+    void supabase
+      .from("library_items")
+      .upsert(
+        {
+          user_id: userId,
+          kind: s.kind,
+          source: s.source.type,
+          title,
+          url: url ?? null,
+          storage_path: s.source.type === "upload" ? s.source.path : null,
+          video_key: s.videoKey,
+          target_lang: s.lang,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "user_id,video_key,target_lang" },
+      )
+      .then(({ error }) => {
+        if (error) console.error("saving to library failed", error.message);
+      });
+  }, []);
+
+  const runTranslation = useCallback(
+    async (run: number) => {
+      setStalled(false);
+      while (run === runRef.current) {
+        const s = sessionRef.current;
+        const list = chunksRef.current;
+        const from = priorityRef.current;
+        let i = list.findIndex((c, idx) => idx >= from && c.out === null);
+        if (i < 0) i = list.findIndex((c) => c.out === null);
+        if (i < 0 || !s) return;
+        let out = "";
+        try {
+          const res = await translate({ data: { videoKey: s.videoKey, lang: s.lang, idx: i } });
+          if (res.error) throw new Error(res.error);
+          out = res.text;
+        } catch {
+          if (run === runRef.current) setStalled(true);
+          return;
+        }
+        if (run !== runRef.current) return;
+        setAll(chunksRef.current.map((c, idx) => (idx === i ? { ...c, out } : c)));
+        saveProgress(false);
+      }
+    },
+    [saveProgress, setAll, translate],
+  );
+
+  /** Builds the dubbing voice. Call inside a tap so phones allow its sound. */
+  const buildSpeaker = (choice: VoiceChoice, lang: LangCode, run: number): Speaker => {
+    const device = new DeviceSpeaker(language(lang).bcp, choice.freeVoice);
+    if (choice.mode === "free") return device;
+    const premium = new PremiumSpeaker(async (i) => {
+      // The audio is made from the saved translation, so wait until that piece is translated.
+      while (run === runRef.current && chunksRef.current[i]?.out == null) await wait(400);
+      const s = sessionRef.current;
+      if (run !== runRef.current || !s) return null;
+      const res = await dub({
+        data: { videoKey: s.videoKey, lang: s.lang, voice: choice.premiumVoice, idx: i, geminiKey: storedGeminiKey() },
+      });
+      if (res.url) return res.url;
+      if (run === runRef.current) setVoiceNote(VOICE_ERRORS[res.error] ?? "voiceFailed");
+      return null;
+    }, device);
+    premium.unlock();
+    return premium;
+  };
+
+  const changeVoice = (choice: VoiceChoice) => {
+    setVoice(choice);
+    saveVoiceChoice(choice);
+    setVoiceNote(null);
+    const s = sessionRef.current;
+    if (!s) return;
+    speakerRef.current?.cancel();
+    speakerRef.current = buildSpeaker(choice, s.lang, s.run);
+    spokenRef.current = -1;
+    // The old voice will never report that it finished, so wait for the new one instead.
+    if (heldRef.current === "speech") heldRef.current = "wait";
+  };
+
+  const start = async () => {
+    setMessage(null);
+    let source: Source | null = null;
+    if (mode === "link") {
+      const id = youtubeId(link);
+      const url = link.trim();
+      if (id) source = { type: "youtube", videoId: id, url: `https://www.youtube.com/watch?v=${id}` };
+      else if (/^https:\/\/[^\s/]+\.[^\s/]+/.test(url) && url.length <= 1000) source = { type: "link", url };
+      else return setMessage("badLink");
+    } else {
+      if (!user) return setMessage("needSignIn");
+      if (!file && !stored) return;
+      if (file && (!file.type.startsWith("video/") || file.size > MAX_UPLOAD)) return setMessage("errTooBig");
+    }
+
+    unlockSpeech();
+    speakerRef.current?.cancel();
+    const run = ++runRef.current;
+    const lang = target;
+    const pickedKind: Kind = /\/shorts\//.test(link) && mode === "link" ? "short" : kind;
+    speakerRef.current = buildSpeaker(voice, lang, run);
+    sessionRef.current = null;
+    metaRef.current = { createdAt: Date.now(), title: "" };
+    priorityRef.current = 0;
+    heldRef.current = null;
+    spokenRef.current = -1;
+    speakingRef.current = -1;
+    setAll([]);
+    setSession(null);
+    setActive(-1);
+    setHolding(false);
+    setStalled(false);
+    setCached(false);
+    setVoiceNote(null);
+    setDownload(null);
+
+    try {
+      if (!source && user) {
+        if (file) {
+          setBusy("upload");
+          const ext = file.name.toLowerCase().match(/\.([a-z0-9]{2,5})$/)?.[1] ?? "mp4";
+          const path = `${user.id}/${crypto.randomUUID()}.${ext}`;
+          const up = await supabase.storage.from("videos").upload(path, file, { contentType: file.type });
+          if (run !== runRef.current) return;
+          if (up.error) return setMessage("errUpload");
+          if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
+          const playUrl = URL.createObjectURL(file);
+          objectUrlRef.current = playUrl;
+          source = { type: "upload", path, playUrl, title: file.name };
+          setStored({ path, title: file.name, playUrl });
+          setFile(null);
+        } else if (stored) {
+          let playUrl = stored.playUrl;
+          if (!playUrl) {
+            const signed = await supabase.storage.from("videos").createSignedUrl(stored.path, 6 * 3600);
+            playUrl = signed.data?.signedUrl ?? null;
+          }
+          if (run !== runRef.current) return;
+          if (!playUrl) return setMessage("errPlay");
+          source = { type: "upload", path: stored.path, playUrl, title: stored.title };
+        }
+      }
+      if (!source) return;
+      const src = source;
+      setBusy("fetch");
+      const apiKey = window.localStorage.getItem(API_KEY_STORAGE)?.trim() || undefined;
+      const ask = (jobId?: string) =>
+        src.type === "upload"
+          ? prepUpload({ data: { path: src.path, apiKey, jobId } })
+          : prepLink({
+              data: {
+                source: src.type === "youtube" ? { type: "youtube", videoId: src.videoId } : { type: "link", url: src.url },
+                apiKey,
+                jobId,
+              },
+            });
+      let res = await ask();
+      for (let tries = 0; res.status === "pending" && tries < 150; tries++) {
+        await wait(2500);
+        if (run !== runRef.current) return;
+        res = await ask(res.jobId);
+      }
+      if (run !== runRef.current) return;
+      if (res.status !== "ready") {
+        return setMessage(res.status === "error" ? (PREPARE_ERRORS[res.code] ?? "errFailed") : "errFailed");
+      }
+      if (!res.pieces.length) return setMessage("errNone");
+
+      const saved = await loadSaved({ data: { videoKey: res.videoKey, lang } });
+      if (run !== runRef.current) return;
+      const known = new Map(saved.pieces.map((p) => [p.idx, p.text]));
+      const pieces: Chunk[] = res.pieces.map((p, i) => ({ text: p.text, start: p.start, out: known.get(i) ?? null }));
+      timedRef.current = pieces[0]?.start !== -1;
+      const next: Session = { run, source: src, kind: pickedKind, lang, videoKey: res.videoKey };
+      sessionRef.current = next;
+      setAll(pieces);
+      setCached(pieces.every((p) => p.out !== null));
+      setSession(next);
+      saveProgress(true);
+      void runTranslation(run);
+    } catch {
+      if (run === runRef.current) setMessage("errFailed");
+    } finally {
+      if (run === runRef.current) setBusy(null);
+    }
+  };
+
+  // The video and the clock that keeps the dubbed voice in step with it.
+  useEffect(() => {
+    if (!session) return;
+    const mount = mountRef.current;
+    if (!mount) return;
+    let cancelled = false;
+    let player: LecturePlayer | null = null;
+    const applied = { rate: 1, audio: false };
+    const fail = () => {
+      if (cancelled) return;
+      runRef.current++;
+      speakerRef.current?.cancel();
+      setMessage(session.source.type === "youtube" ? "errVideo" : "errPlay");
+      setSession(null);
+    };
+    const { source } = session;
+    if (source.type === "youtube") {
+      void createYouTubePlayer(mount, source.videoId, fail).then((p) => {
+        if (cancelled) p.destroy();
+        else player = p;
+      });
+    } else {
+      player = createFilePlayer(mount, source.type === "upload" ? source.playUrl : source.url, fail);
+    }
+
+    const hold = (kind: "wait" | "speech", p: LecturePlayer) => {
+      heldRef.current = kind;
+      setHolding(true);
+      p.pause();
+    };
+    const release = (p: LecturePlayer) => {
+      heldRef.current = null;
+      setHolding(false);
+      p.play();
+    };
+
+    const tick = () => {
+      const p = player;
+      const speaker = speakerRef.current;
+      if (!p || !speaker) return;
+      const state = p.state();
+      const time = p.time();
+      let list = chunksRef.current;
+      if (!list.length) return;
+
+      const title = p.title();
+      if (title && title !== metaRef.current.title) {
+        metaRef.current.title = title;
+        saveProgress(true);
+      }
+
+      // A script without timings is spread evenly over the video's length.
+      const duration = p.duration();
+      if (!timedRef.current && list[0]?.start === -1 && duration > 0) {
+        const total = list.reduce((n, c) => n + c.text.length, 0);
+        let seen = 0;
+        list = list.map((c) => {
+          const startAt = (seen / total) * duration;
+          seen += c.text.length;
+          return { ...c, start: startAt };
+        });
+        setAll(list);
+      }
+
+      if (state === "playing") {
+        if (applied.rate !== rateRef.current) {
+          applied.rate = rateRef.current;
+          p.setRate(applied.rate);
+        }
+        if (applied.audio !== audioRef.current) {
+          applied.audio = audioRef.current;
+          p.setOriginalAudio(applied.audio);
+        }
+      }
+      speaker.rate = rateRef.current;
+
+      let i = 0;
+      for (let k = 0; k < list.length; k++) if ((list[k]?.start ?? 0) <= time) i = k;
+      priorityRef.current = i;
+      speaker.prepare(i);
+      if (i + 1 < list.length) speaker.prepare(i + 1);
+      const ready = list[i]?.out != null && speaker.isReady(i);
+
+      if (heldRef.current) {
+        if (state === "playing") {
+          heldRef.current = null;
+          setHolding(false);
+        } else {
+          if (heldRef.current === "wait" && ready) release(p);
+          return;
+        }
+      }
+      if (state === "paused") {
+        if (speaker.speaking) {
+          speaker.cancel();
+          spokenRef.current = -1;
+        }
+        return;
+      }
+      if (state !== "playing") return;
+
+      if (speaker.speaking) {
+        const j = speakingRef.current;
+        if (i === j) return;
+        if (i === j + 1) return hold("speech", p);
+        speaker.cancel();
+      }
+      if (i === spokenRef.current) return;
+      if (!ready) return hold("wait", p);
+
+      spokenRef.current = i;
+      speakingRef.current = i;
+      setActive(i);
+      speaker.speak(i, list[i]?.out ?? "", () => {
+        if (heldRef.current === "speech" && player) release(player);
+      });
+    };
+    const timer = window.setInterval(tick, 250);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      speakerRef.current?.cancel();
+      player?.destroy();
+      mount.replaceChildren();
+    };
+  }, [session, setAll, saveProgress]);
+
+  useEffect(
+    () => () => {
+      runRef.current++;
+      speakerRef.current?.cancel();
+      if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
+    },
+    [],
+  );
+
+  const done = chunks.filter((c) => c.out !== null).length;
+  const total = chunks.length;
+  const allDone = total > 0 && done === total;
+  const current = active >= 0 ? chunks[active] : undefined;
+  const info = language(target);
+  const canDownload = allDone && voice.mode === "premium" && !download;
+
+  const downloadAudio = async () => {
+    const s = sessionRef.current;
+    if (!s || !canDownload) return;
+    const run = runRef.current;
+    const count = chunksRef.current.length;
+    setVoiceNote(null);
+    setDownload({ done: 0, total: count });
+    try {
+      const files: ArrayBuffer[] = [];
+      for (let i = 0; i < count; i++) {
+        const res = await dub({
+          data: { videoKey: s.videoKey, lang: s.lang, voice: voice.premiumVoice, idx: i, geminiKey: storedGeminiKey() },
+        });
+        if (run !== runRef.current) return;
+        if (!res.url) return setVoiceNote(VOICE_ERRORS[res.error] ?? "voiceFailed");
+        const audio = await fetch(res.url);
+        if (!audio.ok) return setVoiceNote("voiceFailed");
+        files.push(await audio.arrayBuffer());
+        setDownload({ done: i + 1, total: count });
+      }
+      const url = URL.createObjectURL(new Blob([joinWavs(files)], { type: "audio/wav" }));
+      const a = document.createElement("a");
+      a.href = url;
+      const safe = (metaRef.current.title || "video").replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "").slice(0, 50);
+      a.download = `${safe || "video"}-${s.lang}-${voice.premiumVoice}.wav`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 30_000);
+    } catch {
+      setVoiceNote("voiceFailed");
+    } finally {
+      setDownload(null);
+    }
+  };
+
+  const pill = (on: boolean) =>
+    `flex min-w-0 items-center justify-center gap-1.5 rounded-lg border px-2 py-2 text-sm font-medium transition-colors ${
+      on ? "border-primary bg-primary text-primary-foreground" : "bg-card text-muted-foreground hover:text-foreground"
+    }`;
+
+  return (
+    <div className="space-y-3">
+      <form
+        className="space-y-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void start();
+        }}
+      >
+        <div className="grid grid-cols-2 gap-2">
+          <button type="button" aria-pressed={mode === "link"} className={pill(mode === "link")} onClick={() => setMode("link")}>
+            <Link2 className="size-4 shrink-0" aria-hidden />
+            {t("srcLink")}
+          </button>
+          <button type="button" aria-pressed={mode === "upload"} className={pill(mode === "upload")} onClick={() => setMode("upload")}>
+            <Upload className="size-4 shrink-0" aria-hidden />
+            {t("srcUpload")}
+          </button>
+        </div>
+
+        {mode === "link" ? (
+          <div className="space-y-1.5">
+            <label htmlFor="yt-link" className="text-sm font-semibold">
+              {t("tabYoutube")}
+            </label>
+            <Input
+              id="yt-link"
+              type="url"
+              inputMode="url"
+              value={link}
+              placeholder={t("linkPlaceholder")}
+              onChange={(e) => setLink(e.target.value)}
+              className="h-11"
+            />
+          </div>
+        ) : user ? (
+          <div className="space-y-1.5">
+            <label htmlFor="video-file" className="text-sm font-semibold">
+              {t("chooseFile")}
+            </label>
+            <Input
+              id="video-file"
+              type="file"
+              accept="video/mp4,video/quicktime,video/webm,video/*"
+              className="h-11"
+              onChange={(e) => {
+                setFile(e.target.files?.[0] ?? null);
+                setStored(null);
+              }}
+            />
+            {stored && !file && <p className="truncate text-xs text-muted-foreground">{t("savedUpload", { name: stored.title })}</p>}
+          </div>
+        ) : (
+          <p className="rounded-lg border border-accent bg-accent/20 px-3 py-2 text-sm">
+            {t("needSignIn")}{" "}
+            <Link to="/auth" className="font-semibold underline">
+              {t("signIn")}
+            </Link>
+          </p>
+        )}
+
+        <div className="grid grid-cols-2 gap-2">
+          <button type="button" aria-pressed={kind === "video"} className={pill(kind === "video")} onClick={() => setKind("video")}>
+            {t("kindVideo")}
+          </button>
+          <button type="button" aria-pressed={kind === "short"} className={pill(kind === "short")} onClick={() => setKind("short")}>
+            {t("kindShort")}
+          </button>
+        </div>
+
+        <div className="space-y-1.5">
+          <label htmlFor="target-lang" className="text-sm font-semibold">
+            {t("targetLang")}
+          </label>
+          <select
+            id="target-lang"
+            value={target}
+            onChange={(e) => setTarget(language(e.target.value).code)}
+            className="h-11 w-full rounded-md border border-input bg-background px-3 text-base"
+          >
+            {LANGUAGES.map((l) => (
+              <option key={l.code} value={l.code}>
+                {l.native} · {l.name}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <details className="rounded-xl border bg-card p-3">
+          <summary className="flex cursor-pointer items-center gap-1.5 text-sm font-semibold">
+            <Volume2 className="size-4 shrink-0 text-accent-strong" aria-hidden />
+            {t("voiceTitle")}:{" "}
+            <span className="font-normal text-muted-foreground">
+              {voice.mode === "premium" ? `Gemini · ${voice.premiumVoice}` : t("voiceFree")}
+            </span>
+          </summary>
+          <div className="mt-3">
+            <VoiceSettings key={voice.mode + (session?.lang ?? target)} lang={session?.lang ?? target} choice={voice} onChange={changeVoice} />
+          </div>
+        </details>
+
+        <Button
+          type="submit"
+          size="lg"
+          className="h-12 w-full text-base"
+          disabled={busy !== null || (mode === "link" ? !link.trim() : !user || (!file && !stored))}
+        >
+          {busy ? <Loader2 className="size-5 animate-spin" aria-hidden /> : <Play className="size-5" aria-hidden />}
+          {t("translatePlayIn", { lang: uiLang === "hi" ? info.native : info.name })}
+        </Button>
+      </form>
+
+      {busy && (
+        <p className="flex items-center gap-2 rounded-lg bg-muted px-3 py-2 text-sm" aria-live="polite">
+          <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden />
+          {t(busy === "upload" ? "uploading" : "fetching")}
+        </p>
+      )}
+
+      {message && (
+        <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+          {t(message)}
+        </p>
+      )}
+
+      {session && (
+        <div className="space-y-3">
+          <div
+            ref={mountRef}
+            className={`overflow-hidden rounded-xl bg-foreground [&>iframe]:size-full ${
+              session.kind === "short" ? "mx-auto aspect-[9/16] w-full max-w-xs" : "aspect-video w-full"
+            }`}
+          />
+
+          <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 rounded-lg border bg-card px-3 py-2">
+            <div role="group" aria-label={t("speed")} className="flex min-w-0 flex-wrap items-center gap-1">
+              <span className="mr-1 text-xs font-semibold text-muted-foreground">{t("speed")}</span>
+              {SPEEDS.map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  aria-pressed={rate === s}
+                  onClick={() => setRate(s)}
+                  className={`rounded-full border px-2.5 py-1 text-xs font-medium ${
+                    rate === s ? "border-primary bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  {s}x
+                </button>
+              ))}
+            </div>
+            <label className="flex shrink-0 items-center gap-2 text-xs font-semibold">
+              {t("originalAudio")}
+              <Switch checked={originalAudio} onCheckedChange={setOriginalAudio} />
+            </label>
+          </div>
+
+          <div className="rounded-lg bg-muted px-3 py-2 text-sm" aria-live="polite">
+            <span>{cached ? t("fromCache") : allDone ? t("allDone") : t("progress", { done, total })}</span>
+            <Progress value={total ? (done / total) * 100 : 0} className="mt-2 h-1.5" />
+          </div>
+
+          {stalled && (
+            <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+              <span className="min-w-0">{t("errTranslate")}</span>
+              <Button size="sm" variant="outline" className="shrink-0" onClick={() => void runTranslation(runRef.current)}>
+                {t("continue")}
+              </Button>
+            </div>
+          )}
+
+          {voiceNote && (
+            <p role="alert" className="rounded-lg border border-accent bg-accent/20 px-3 py-2 text-sm">
+              {t(voiceNote)}
+            </p>
+          )}
+
+          <div className="space-y-2 rounded-xl border bg-card p-3">
+            <div>
+              <p className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">{t("subOriginal")}</p>
+              <p className="mt-1 max-h-28 overflow-y-auto text-sm leading-relaxed text-muted-foreground">{current?.text ?? "…"}</p>
+            </div>
+            <div className="border-t pt-2">
+              <p className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-accent-strong uppercase">
+                <Volume2 className="size-4 shrink-0" aria-hidden />
+                {t("subTranslated")} · {language(session.lang).native}
+              </p>
+              <p lang={session.lang} className="mt-1 max-h-40 overflow-y-auto text-base leading-relaxed">
+                {current?.out || (holding || active < 0 ? t("waitingDub") : "")}
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <Button variant="secondary" className="h-11 w-full" disabled={!canDownload} onClick={() => void downloadAudio()}>
+              {download ? <Loader2 className="size-4 animate-spin" aria-hidden /> : <Download className="size-4" aria-hidden />}
+              {download ? t("downloadingAudio", download) : t("downloadAudio")}
+            </Button>
+            {!canDownload && !download && <p className="text-xs text-muted-foreground">{t("downloadNeedsPremium")}</p>}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

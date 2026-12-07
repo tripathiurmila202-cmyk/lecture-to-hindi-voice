@@ -5,7 +5,7 @@ import { downloadNotes, type SavedLecture } from "@/lib/saved";
 
 export function SavedLectures({ lectures, onRemove }: { lectures: SavedLecture[]; onRemove: (id: string) => void }) {
   const { t, lang } = useLang();
-  const label = { youtube: t("srcYoutube"), text: t("srcText"), mic: t("srcMic") };
+  const label = { youtube: t("srcYoutube"), video: t("srcVideo"), text: t("srcText"), mic: t("srcMic") };
 
   return (
     <section aria-labelledby="saved-title" className="space-y-3">
