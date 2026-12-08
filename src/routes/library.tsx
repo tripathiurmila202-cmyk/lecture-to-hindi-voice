@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, createFileRoute } from "@tanstack/react-router";
-import { LogOut, Trash2 } from "lucide-react";
+import { Globe, Lock, LogOut, Trash2 } from "lucide-react";
 import { AppHeader } from "@/components/AppHeader";
 import { SavedLectures } from "@/components/SavedLectures";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -43,7 +43,7 @@ function LibraryPage() {
     queryFn: async () => {
       const { data, error } = await supabase
         .from("library_items")
-        .select("id, kind, source, title, storage_path, target_lang, updated_at")
+        .select("id, kind, source, title, storage_path, target_lang, updated_at, is_public")
         .order("updated_at", { ascending: false });
       if (error) throw new Error(error.message);
       return data;
@@ -91,6 +91,12 @@ function LibraryPage() {
     await queryClient.invalidateQueries({ queryKey: ["library", userId] });
   };
 
+  const setVisibility = async (id: string, isPublic: boolean) => {
+    await supabase.from("library_items").update({ is_public: isPublic }).eq("id", id);
+    await queryClient.invalidateQueries({ queryKey: ["library", userId] });
+    await queryClient.invalidateQueries({ queryKey: ["feed"] });
+  };
+
   const list = (kind: "video" | "short") => {
     const rows = (items.data ?? []).filter((r) => r.kind === kind);
     if (items.isError) return <p role="alert" className="text-sm text-destructive">{t("libFailed")}</p>;
@@ -111,6 +117,16 @@ function LibraryPage() {
                 {language(r.target_lang).native} ·{" "}
                 {new Date(r.updated_at).toLocaleDateString(lang === "hi" ? "hi-IN" : "en-IN", { dateStyle: "medium" })}
               </p>
+              <Button
+                variant="outline"
+                size="sm"
+                className="mt-2 h-8"
+                aria-pressed={r.is_public}
+                onClick={() => void setVisibility(r.id, !r.is_public)}
+              >
+                {r.is_public ? <Globe className="size-4" aria-hidden /> : <Lock className="size-4" aria-hidden />}
+                {t(r.is_public ? "visPublic" : "visPrivate")}
+              </Button>
             </div>
             <div className="flex shrink-0 items-center gap-1">
               <Button asChild size="sm">

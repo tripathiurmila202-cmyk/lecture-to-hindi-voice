@@ -4,19 +4,27 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useLang } from "@/lib/i18n";
 import { API_KEY_STORAGE } from "@/lib/saved";
+import { GEMINI_KEY_STORAGE } from "@/lib/settings";
 
-export function ApiKeyBar() {
+const KEYS = {
+  supadata: { storage: API_KEY_STORAGE, label: "keyLabel", help: "keyHelp" },
+  gemini: { storage: GEMINI_KEY_STORAGE, label: "geminiKeyLabel", help: "geminiHelp" },
+} as const;
+
+/** A key box with Save. The key stays on this device. */
+export function ApiKeyBar({ which = "supadata" }: { which?: keyof typeof KEYS }) {
   const { t } = useLang();
+  const { storage, label, help } = KEYS[which];
   const [value, setValue] = useState("");
   const [saved, setSaved] = useState(false);
 
   useEffect(() => {
-    const stored = window.localStorage.getItem(API_KEY_STORAGE);
+    const stored = window.localStorage.getItem(storage);
     if (stored) {
       setValue(stored);
       setSaved(true);
     }
-  }, []);
+  }, [storage]);
 
   return (
     <form
@@ -24,18 +32,18 @@ export function ApiKeyBar() {
       onSubmit={(e) => {
         e.preventDefault();
         const key = value.trim();
-        if (key) window.localStorage.setItem(API_KEY_STORAGE, key);
-        else window.localStorage.removeItem(API_KEY_STORAGE);
+        if (key) window.localStorage.setItem(storage, key);
+        else window.localStorage.removeItem(storage);
         setSaved(Boolean(key));
       }}
     >
-      <label htmlFor="supadata-key" className="flex items-center gap-1.5 text-sm font-semibold">
+      <label htmlFor={`${which}-key`} className="flex items-center gap-1.5 text-sm font-semibold">
         <KeyRound className="size-4 shrink-0 text-accent-strong" aria-hidden />
-        {t("keyLabel")}
+        {t(label)}
       </label>
       <div className="mt-2 grid grid-cols-[minmax(0,1fr)_auto] gap-2">
         <Input
-          id="supadata-key"
+          id={`${which}-key`}
           type="password"
           autoComplete="off"
           value={value}
@@ -57,7 +65,7 @@ export function ApiKeyBar() {
             <span className="text-success">{t("saved")}</span>
           </>
         ) : (
-          t("keyHelp")
+          t(help)
         )}
       </p>
     </form>

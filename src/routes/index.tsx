@@ -1,18 +1,21 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createFileRoute } from "@tanstack/react-router";
-import { FileText, Mic, Youtube } from "lucide-react";
+import { Search } from "lucide-react";
 import { ApiKeyBar } from "@/components/ApiKeyBar";
-import { MicLecture } from "@/components/MicLecture";
-import { SavedLectures } from "@/components/SavedLectures";
-import { TextLecture } from "@/components/TextLecture";
 import { AppHeader } from "@/components/AppHeader";
+import { Explore } from "@/components/Explore";
 import { Studio, type StudioPreset } from "@/components/Studio";
+import { Input } from "@/components/ui/input";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/lib/auth";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import type { FeedItem } from "@/lib/feed";
 import { useLang } from "@/lib/i18n";
-import { loadLectures, removeLecture, upsertLecture, type SavedLecture } from "@/lib/saved";
-import { hasHindiVoice, speechSupported } from "@/lib/speech";
+import { upsertLecture, type SavedLecture } from "@/lib/saved";
+
+interface HomeSearch {
+  item?: string;
+  q?: string;
+}
 
 const TITLE = "VidyaVani — English & Japanese lectures in Hindi voice";
 const DESCRIPTION =
@@ -29,29 +32,45 @@ export const Route = createFileRoute("/")({
       { name: "twitter:card", content: "summary_large_image" },
     ],
   }),
-  validateSearch: (s: Record<string, unknown>): { item?: string } =>
-    typeof s["item"] === "string" ? { item: s["item"] } : {},
+  validateSearch: (s: Record<string, unknown>): HomeSearch => {
+    const out: HomeSearch = {};
+    if (typeof s["item"] === "string") out.item = s["item"];
+    if (typeof s["q"] === "string" && s["q"]) out.q = s["q"].slice(0, 100);
+    return out;
+  },
   component: Home,
 });
 
 function Home() {
   const { t } = useLang();
-  const { item } = Route.useSearch();
+  const { item, q = "" } = Route.useSearch();
+  const navigate = Route.useNavigate();
   const { user } = useAuth();
   const [preset, setPreset] = useState<StudioPreset | null>(null);
-  const [lectures, setLectures] = useState<SavedLecture[]>([]);
   const [full, setFull] = useState(false);
-  const [voiceMissing, setVoiceMissing] = useState(false);
+  const [text, setText] = useState(q);
+  const studioRef = useRef<HTMLElement>(null);
+  const exploreRef = useRef<HTMLElement>(null);
 
+  // The search text lives in the address, so a search can be shared or reopened.
   useEffect(() => {
-    setLectures(loadLectures());
-    if (!speechSupported()) return;
-    // Voices load a moment after the page; check again once they arrive.
-    const check = () => setVoiceMissing(window.speechSynthesis.getVoices().length > 0 && !hasHindiVoice());
-    check();
-    window.speechSynthesis.addEventListener("voiceschanged", check);
-    return () => window.speechSynthesis.removeEventListener("voiceschanged", check);
-  }, []);
+    const next = text.trim().slice(0, 100);
+    if (next === q) return;
+    const timer = window.setTimeout(() => {
+      void navigate({
+        to: ".",
+        search: (prev) => {
+          const out: HomeSearch = {};
+          if (prev.item) out.item = prev.item;
+          if (next) out.q = next;
+          return out;
+        },
+        replace: true,
+        resetScroll: false,
+      });
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [text, q, navigate]);
 
   // Opening an item from My Library fills the studio with it.
   useEffect(() => {
@@ -59,7 +78,7 @@ function Home() {
     let off = false;
     void supabase
       .from("library_items")
-      .select("kind, source, url, storage_path, title, target_lang")
+      .select("kind, source, url, storage_path, title, target_lang, is_public")
       .eq("id", item)
       .maybeSingle()
       .then(({ data }) => {
@@ -71,6 +90,7 @@ function Home() {
           storagePath: data.storage_path,
           title: data.title,
           lang: data.target_lang,
+          isPublic: data.is_public,
         });
       });
     return () => {
@@ -78,54 +98,56 @@ function Home() {
     };
   }, [item, user]);
 
-  const save = useCallback((lecture: SavedLecture) => {
-    const list = upsertLecture(lecture);
-    if (list) setLectures(list);
-    setFull(list === null);
+  // Picking a card in the gallery fills the studio with that video.
+  const pick = useCallback((f: FeedItem) => {
+    setPreset({
+      kind: f.kind,
+      source: f.source,
+      url: f.url,
+      storagePath: null,
+      title: f.title,
+      lang: f.langs[0] ?? "hi",
+      isPublic: null,
+      ...(f.source === "upload" ? { publicId: f.id } : {}),
+    });
+    studioRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   }, []);
 
-  const tabs = [
-    { value: "youtube", label: t("tabStudio"), Icon: Youtube },
-    { value: "text", label: t("tabText"), Icon: FileText },
-    { value: "mic", label: t("tabMic"), Icon: Mic },
-  ] as const;
+  const save = useCallback((lecture: SavedLecture) => {
+    setFull(upsertLecture(lecture) === null);
+  }, []);
 
   return (
     <div className="min-h-screen bg-background">
       <main className="mx-auto w-full max-w-2xl space-y-5 px-4 pt-5 pb-16">
         <AppHeader />
 
-        <ApiKeyBar />
+        <form
+          role="search"
+          className="relative"
+          onSubmit={(e) => {
+            e.preventDefault();
+            exploreRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+          }}
+        >
+          <Search className="pointer-events-none absolute top-1/2 left-3.5 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
+          <Input
+            type="search"
+            enterKeyHint="search"
+            value={text}
+            maxLength={100}
+            aria-label={t("searchPlaceholder")}
+            placeholder={t("searchPlaceholder")}
+            onChange={(e) => setText(e.target.value)}
+            className="h-11 rounded-full bg-card pl-10"
+          />
+        </form>
 
-        {voiceMissing && (
-          <p className="rounded-lg border border-accent bg-accent/20 px-3 py-2 text-sm">{t("noVoice")}</p>
-        )}
+        <section ref={studioRef} aria-label={t("tabStudio")} className="scroll-mt-4 rounded-2xl border bg-card/60 p-3 sm:p-4">
+          <Studio onSave={save} preset={preset} />
+        </section>
 
-        <Tabs defaultValue="youtube" className="space-y-3">
-          <TabsList className="grid h-auto w-full grid-cols-3 gap-1 p-1">
-            {tabs.map(({ value, label, Icon }) => (
-              <TabsTrigger
-                key={value}
-                value={value}
-                className="flex h-auto min-w-0 flex-col gap-1 px-1 py-2 text-xs leading-tight whitespace-normal sm:text-sm"
-              >
-                <Icon className="size-4 shrink-0" aria-hidden />
-                {label}
-              </TabsTrigger>
-            ))}
-          </TabsList>
-          <div className="rounded-2xl border bg-card/60 p-3 sm:p-4">
-            <TabsContent value="youtube" className="mt-0">
-              <Studio onSave={save} preset={preset} />
-            </TabsContent>
-            <TabsContent value="text" className="mt-0">
-              <TextLecture onSave={save} />
-            </TabsContent>
-            <TabsContent value="mic" className="mt-0">
-              <MicLecture onSave={save} />
-            </TabsContent>
-          </div>
-        </Tabs>
+        <ApiKeyBar which="gemini" />
 
         {full && (
           <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
@@ -133,7 +155,9 @@ function Home() {
           </p>
         )}
 
-        <SavedLectures lectures={lectures} onRemove={(id) => setLectures(removeLecture(id))} />
+        <section ref={exploreRef} aria-label={t("exploreTitle")} className="scroll-mt-4">
+          <Explore q={q} onPick={pick} />
+        </section>
       </main>
     </div>
   );

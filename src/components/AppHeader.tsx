@@ -2,6 +2,7 @@ import { Link } from "@tanstack/react-router";
 import { LibraryBig, LogIn } from "lucide-react";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { useAuth } from "@/lib/auth";
+import { SettingsPanel } from "@/components/SettingsPanel";
 import { useLang } from "@/lib/i18n";
 
 export function AppHeader() {
@@ -36,6 +37,8 @@ export function AppHeader() {
             </button>
           ))}
         </div>
+        <div className="flex items-center gap-2">
+          <SettingsPanel />
         {!loading &&
           (user ? (
             <Link
@@ -58,6 +61,7 @@ export function AppHeader() {
               {t("signIn")}
             </Link>
           ))}
+        </div>
       </div>
     </header>
   );

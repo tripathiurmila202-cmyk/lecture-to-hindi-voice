@@ -46,6 +46,7 @@ export type Database = {
         Row: {
           created_at: string
           id: string
+          is_public: boolean
           kind: string
           source: string
           storage_path: string | null
@@ -60,6 +61,7 @@ export type Database = {
         Insert: {
           created_at?: string
           id?: string
+          is_public?: boolean
           kind?: string
           source: string
           storage_path?: string | null
@@ -73,6 +75,7 @@ export type Database = {
         Update: {
           created_at?: string
           id?: string
+          is_public?: boolean
           kind?: string
           source?: string
           storage_path?: string | null

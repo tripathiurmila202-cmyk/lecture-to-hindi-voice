@@ -5,8 +5,10 @@ Built and connected to the home screen (compiles; not yet tried in the running a
 - [x] Studio: upload or link, video/short, target language, original-sound toggle, speed, dual subtitles
 - [x] Voice settings: Free and Premium tabs, Gemini key field, "Listen Sample" on every voice
 - [x] Shared cache of scripts, translations and premium audio; download of dubbed audio (premium voices)
+- [x] Public / Private choice, search bar and Explore gallery on the home screen
+- [x] Settings panel in the header (voices, speed, original sound, Supadata key, more tools)
 
 Still open:
 - [ ] Try every flow in the running app: sign-up and Google sign-in, upload, library open/delete, premium voices (needs a real Gemini key), new videos (needs a Supadata key)
-- [ ] "Paste Lecture Text" and "Live Mic" still translate into Hindi only with the device voice
+- [ ] "Paste Lecture Text" and "Live Mic" (now under Settings → More tools) still translate into Hindi only with the device voice
 - [ ] Download of the video with the dubbed voice mixed in (only audio download exists)

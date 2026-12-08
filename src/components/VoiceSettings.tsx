@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
-import { Check, KeyRound, Loader2, Play } from "lucide-react";
+import { Check, Loader2, Play } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useLang, type StringKey } from "@/lib/i18n";
 import { PREMIUM_VOICES, language, type LangCode, type PremiumVoice } from "@/lib/languages";
@@ -36,19 +35,12 @@ export function VoiceSettings({ lang, choice, onChange }: Props) {
   const preview = useServerFn(previewVoice);
   const info = language(lang);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
-  const [key, setKey] = useState("");
-  const [keySaved, setKeySaved] = useState(false);
   const [loadingVoice, setLoadingVoice] = useState<PremiumVoice | null>(null);
   const [note, setNote] = useState<StringKey | null>(null);
   const speakerRef = useRef<HindiSpeaker | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
-    const stored = window.localStorage.getItem(GEMINI_KEY_STORAGE);
-    if (stored) {
-      setKey(stored);
-      setKeySaved(true);
-    }
     return () => audioRef.current?.pause();
   }, []);
 
@@ -150,41 +142,7 @@ export function VoiceSettings({ lang, choice, onChange }: Props) {
       </TabsContent>
 
       <TabsContent value="premium" className="mt-0 space-y-2">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            const value = key.trim();
-            if (value) window.localStorage.setItem(GEMINI_KEY_STORAGE, value);
-            else window.localStorage.removeItem(GEMINI_KEY_STORAGE);
-            setKeySaved(Boolean(value));
-            setNote(null);
-          }}
-        >
-          <label htmlFor="gemini-key" className="flex items-center gap-1.5 text-sm font-semibold">
-            <KeyRound className="size-4 shrink-0 text-accent-strong" aria-hidden />
-            {t("geminiKeyLabel")}
-          </label>
-          <div className="mt-1.5 grid grid-cols-[minmax(0,1fr)_auto] gap-2">
-            <Input
-              id="gemini-key"
-              type="password"
-              autoComplete="off"
-              value={key}
-              placeholder={t("keyPlaceholder")}
-              onChange={(e) => {
-                setKey(e.target.value);
-                setKeySaved(false);
-              }}
-              className="h-10 min-w-0"
-            />
-            <Button type="submit" className="h-10 shrink-0">
-              {t("save")}
-            </Button>
-          </div>
-          <p className="mt-1 text-xs text-muted-foreground" aria-live="polite">
-            {keySaved ? <span className="text-success">{t("saved")}</span> : t("geminiHelp")}
-          </p>
-        </form>
+        <p className="text-xs text-muted-foreground">{t("geminiOnHome")}</p>
         <ul className="space-y-1.5">
           {PREMIUM_VOICES.map((v) =>
             row(

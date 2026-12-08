@@ -15,6 +15,13 @@
       "when": 1796547566566,
       "tag": "0001_avatar_file_access",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796694439714,
+      "tag": "0002_library_public_flag",
+      "breakpoints": true
     }
   ]
 }

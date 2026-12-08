@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { Download, Link2, Loader2, Play, Upload, Volume2 } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
+import { Download, Globe, Link2, Loader2, Lock, Play, Upload, Volume2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
-import { Switch } from "@/components/ui/switch";
-import { VOICE_ERRORS, VoiceSettings, storedGeminiKey } from "@/components/VoiceSettings";
+import { VOICE_ERRORS, storedGeminiKey } from "@/components/VoiceSettings";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/lib/auth";
 import { youtubeId } from "@/lib/chunking";
@@ -14,7 +14,9 @@ import { useLang, type StringKey } from "@/lib/i18n";
 import { LANGUAGES, language, type LangCode } from "@/lib/languages";
 import { createFilePlayer, createYouTubePlayer, type LecturePlayer } from "@/lib/players";
 import { API_KEY_STORAGE, type SavedLecture } from "@/lib/saved";
-import { DEFAULT_VOICE, loadVoiceChoice, saveVoiceChoice, type VoiceChoice } from "@/lib/settings";
+import { openPublicUpload, preparePublicUpload } from "@/lib/feed.functions";
+import { type VoiceChoice } from "@/lib/settings";
+import { useSettings } from "@/lib/settings-context";
 import { DeviceSpeaker, PremiumSpeaker, type Speaker } from "@/lib/speakers";
 import { unlockSpeech } from "@/lib/speech";
 import { dubPiece, loadTranslation, prepareLink, prepareUpload, translatePiece } from "@/lib/studio.functions";
@@ -24,7 +26,7 @@ type Kind = "video" | "short";
 type Source =
   | { type: "youtube"; videoId: string; url: string }
   | { type: "link"; url: string }
-  | { type: "upload"; path: string; playUrl: string; title: string };
+  | { type: "upload"; path: string; playUrl: string; title: string; /** Set when it is another creator's public upload. */ publicId?: string };
 
 interface Chunk {
   text: string;
@@ -40,6 +42,8 @@ interface Session {
   kind: Kind;
   lang: LangCode;
   videoKey: string;
+  /** null leaves the saved choice as it is. */
+  isPublic: boolean | null;
 }
 
 /** A library item to load into the studio. */
@@ -50,9 +54,12 @@ export interface StudioPreset {
   storagePath: string | null;
   title: string;
   lang: string;
+  /** The saved Public / Private choice; null for an item picked from the public gallery. */
+  isPublic: boolean | null;
+  /** A public upload from the gallery, played through its public id. */
+  publicId?: string;
 }
 
-const SPEEDS = [0.75, 1, 1.25, 1.5] as const;
 const MAX_UPLOAD = 50 * 1024 * 1024;
 const PREPARE_ERRORS: Record<string, StringKey> = {
   key: "errKey",
@@ -66,8 +73,13 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; preset: StudioPreset | null }) {
   const { t, lang: uiLang } = useLang();
   const { user } = useAuth();
+  const queryClient = useQueryClient();
+  const { voice, prefs, update } = useSettings();
+  const { target, rate, originalAudio } = prefs;
   const prepLink = useServerFn(prepareLink);
   const prepUpload = useServerFn(prepareUpload);
+  const prepPublic = useServerFn(preparePublicUpload);
+  const openPublic = useServerFn(openPublicUpload);
   const loadSaved = useServerFn(loadTranslation);
   const translate = useServerFn(translatePiece);
   const dub = useServerFn(dubPiece);
@@ -75,12 +87,9 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
   const [mode, setMode] = useState<"link" | "upload">("link");
   const [link, setLink] = useState("");
   const [file, setFile] = useState<File | null>(null);
-  const [stored, setStored] = useState<{ path: string; title: string; playUrl: string | null } | null>(null);
+  const [stored, setStored] = useState<{ path: string; title: string; playUrl: string | null; publicId?: string } | null>(null);
+  const [visibility, setVisibility] = useState<boolean | null>(false);
   const [kind, setKind] = useState<Kind>("video");
-  const [target, setTarget] = useState<LangCode>("hi");
-  const [voice, setVoice] = useState<VoiceChoice>(DEFAULT_VOICE);
-  const [originalAudio, setOriginalAudio] = useState(false);
-  const [rate, setRate] = useState(1);
 
   const [session, setSession] = useState<Session | null>(null);
   const [chunks, setChunks] = useState<Chunk[]>([]);
@@ -114,21 +123,25 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
   rateRef.current = rate;
   audioRef.current = originalAudio;
 
-  useEffect(() => setVoice(loadVoiceChoice()), []);
-
   useEffect(() => {
     if (!preset) return;
     setKind(preset.kind);
-    setTarget(language(preset.lang).code);
-    if (preset.source === "upload" && preset.storagePath) {
+    setVisibility(preset.isPublic);
+    update({ target: language(preset.lang).code });
+    if (preset.source === "upload" && (preset.storagePath || preset.publicId)) {
       setMode("upload");
       setFile(null);
-      setStored({ path: preset.storagePath, title: preset.title, playUrl: null });
+      setStored({
+        path: preset.storagePath ?? "",
+        title: preset.title,
+        playUrl: null,
+        ...(preset.publicId ? { publicId: preset.publicId } : {}),
+      });
     } else {
       setMode("link");
       setLink(preset.url ?? "");
     }
-  }, [preset]);
+  }, [preset, update]);
 
   const setAll = useCallback((next: Chunk[]) => {
     chunksRef.current = next;
@@ -155,7 +168,9 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
       });
     }
     const userId = userIdRef.current;
-    if (!toLibrary || !userId) return;
+    // Someone else's public upload is only watched; it is not copied into this user's library.
+    if (!toLibrary || !userId || (s.source.type === "upload" && s.source.publicId)) return;
+    const shared = s.isPublic;
     void supabase
       .from("library_items")
       .upsert(
@@ -169,13 +184,15 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
           video_key: s.videoKey,
           target_lang: s.lang,
           updated_at: new Date().toISOString(),
+          ...(shared === null ? {} : { is_public: shared }),
         },
         { onConflict: "user_id,video_key,target_lang" },
       )
       .then(({ error }) => {
         if (error) console.error("saving to library failed", error.message);
+        else if (shared) void queryClient.invalidateQueries({ queryKey: ["feed"] });
       });
-  }, []);
+  }, [queryClient]);
 
   const runTranslation = useCallback(
     async (run: number) => {
@@ -224,18 +241,18 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
     return premium;
   };
 
-  const changeVoice = (choice: VoiceChoice) => {
-    setVoice(choice);
-    saveVoiceChoice(choice);
+  // A voice picked in Settings takes over the video that is playing.
+  useEffect(() => {
     setVoiceNote(null);
     const s = sessionRef.current;
     if (!s) return;
     speakerRef.current?.cancel();
-    speakerRef.current = buildSpeaker(choice, s.lang, s.run);
+    speakerRef.current = buildSpeaker(voice, s.lang, s.run);
     spokenRef.current = -1;
     // The old voice will never report that it finished, so wait for the new one instead.
     if (heldRef.current === "speech") heldRef.current = "wait";
-  };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voice]);
 
   const start = async () => {
     setMessage(null);
@@ -247,8 +264,8 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
       else if (/^https:\/\/[^\s/]+\.[^\s/]+/.test(url) && url.length <= 1000) source = { type: "link", url };
       else return setMessage("badLink");
     } else {
-      if (!user) return setMessage("needSignIn");
       if (!file && !stored) return;
+      if (!user && !(stored?.publicId && !file)) return setMessage("needSignIn");
       if (file && (!file.type.startsWith("video/") || file.size > MAX_UPLOAD)) return setMessage("errTooBig");
     }
 
@@ -274,8 +291,8 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
     setDownload(null);
 
     try {
-      if (!source && user) {
-        if (file) {
+      if (!source) {
+        if (file && user) {
           setBusy("upload");
           const ext = file.name.toLowerCase().match(/\.([a-z0-9]{2,5})$/)?.[1] ?? "mp4";
           const path = `${user.id}/${crypto.randomUUID()}.${ext}`;
@@ -290,13 +307,21 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
           setFile(null);
         } else if (stored) {
           let playUrl = stored.playUrl;
-          if (!playUrl) {
+          if (!playUrl && stored.publicId) {
+            playUrl = (await openPublic({ data: { id: stored.publicId } })).playUrl;
+          } else if (!playUrl) {
             const signed = await supabase.storage.from("videos").createSignedUrl(stored.path, 6 * 3600);
             playUrl = signed.data?.signedUrl ?? null;
           }
           if (run !== runRef.current) return;
           if (!playUrl) return setMessage("errPlay");
-          source = { type: "upload", path: stored.path, playUrl, title: stored.title };
+          source = {
+            type: "upload",
+            path: stored.path,
+            playUrl,
+            title: stored.title,
+            ...(stored.publicId ? { publicId: stored.publicId } : {}),
+          };
         }
       }
       if (!source) return;
@@ -305,7 +330,9 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
       const apiKey = window.localStorage.getItem(API_KEY_STORAGE)?.trim() || undefined;
       const ask = (jobId?: string) =>
         src.type === "upload"
-          ? prepUpload({ data: { path: src.path, apiKey, jobId } })
+          ? src.publicId
+            ? prepPublic({ data: { id: src.publicId, apiKey, jobId } })
+            : prepUpload({ data: { path: src.path, apiKey, jobId } })
           : prepLink({
               data: {
                 source: src.type === "youtube" ? { type: "youtube", videoId: src.videoId } : { type: "link", url: src.url },
@@ -330,7 +357,7 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
       const known = new Map(saved.pieces.map((p) => [p.idx, p.text]));
       const pieces: Chunk[] = res.pieces.map((p, i) => ({ text: p.text, start: p.start, out: known.get(i) ?? null }));
       timedRef.current = pieces[0]?.start !== -1;
-      const next: Session = { run, source: src, kind: pickedKind, lang, videoKey: res.videoKey };
+      const next: Session = { run, source: src, kind: pickedKind, lang, videoKey: res.videoKey, isPublic: visibility };
       sessionRef.current = next;
       setAll(pieces);
       setCached(pieces.every((p) => p.out !== null));
@@ -560,7 +587,10 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
               inputMode="url"
               value={link}
               placeholder={t("linkPlaceholder")}
-              onChange={(e) => setLink(e.target.value)}
+              onChange={(e) => {
+                setLink(e.target.value);
+                setVisibility((v) => v ?? false);
+              }}
               className="h-11"
             />
           </div>
@@ -577,10 +607,17 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
               onChange={(e) => {
                 setFile(e.target.files?.[0] ?? null);
                 setStored(null);
+                setVisibility((v) => v ?? false);
               }}
             />
-            {stored && !file && <p className="truncate text-xs text-muted-foreground">{t("savedUpload", { name: stored.title })}</p>}
+            {stored && !file && (
+              <p className="truncate text-xs text-muted-foreground">
+                {t(stored.publicId ? "sharedVideo" : "savedUpload", { name: stored.title })}
+              </p>
+            )}
           </div>
+        ) : stored?.publicId ? (
+          <p className="truncate rounded-lg border bg-card px-3 py-2 text-sm">{t("sharedVideo", { name: stored.title })}</p>
         ) : (
           <p className="rounded-lg border border-accent bg-accent/20 px-3 py-2 text-sm">
             {t("needSignIn")}{" "}
@@ -606,7 +643,7 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
           <select
             id="target-lang"
             value={target}
-            onChange={(e) => setTarget(language(e.target.value).code)}
+            onChange={(e) => update({ target: language(e.target.value).code })}
             className="h-11 w-full rounded-md border border-input bg-background px-3 text-base"
           >
             {LANGUAGES.map((l) => (
@@ -617,24 +654,24 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
           </select>
         </div>
 
-        <details className="rounded-xl border bg-card p-3">
-          <summary className="flex cursor-pointer items-center gap-1.5 text-sm font-semibold">
-            <Volume2 className="size-4 shrink-0 text-accent-strong" aria-hidden />
-            {t("voiceTitle")}:{" "}
-            <span className="font-normal text-muted-foreground">
-              {voice.mode === "premium" ? `Gemini · ${voice.premiumVoice}` : t("voiceFree")}
-            </span>
-          </summary>
-          <div className="mt-3">
-            <VoiceSettings key={voice.mode + (session?.lang ?? target)} lang={session?.lang ?? target} choice={voice} onChange={changeVoice} />
+        {user && visibility !== null && (
+          <div role="group" aria-label={t("visLabel")} className="grid grid-cols-2 gap-2">
+            <button type="button" aria-pressed={!visibility} className={pill(!visibility)} onClick={() => setVisibility(false)}>
+              <Lock className="size-4 shrink-0" aria-hidden />
+              <span className="min-w-0">{t("visPrivate")}</span>
+            </button>
+            <button type="button" aria-pressed={visibility} className={pill(visibility)} onClick={() => setVisibility(true)}>
+              <Globe className="size-4 shrink-0" aria-hidden />
+              <span className="min-w-0">{t("visPublic")}</span>
+            </button>
           </div>
-        </details>
+        )}
 
         <Button
           type="submit"
           size="lg"
           className="h-12 w-full text-base"
-          disabled={busy !== null || (mode === "link" ? !link.trim() : !user || (!file && !stored))}
+          disabled={busy !== null || (mode === "link" ? !link.trim() : (!file && !stored) || (!user && !stored?.publicId))}
         >
           {busy ? <Loader2 className="size-5 animate-spin" aria-hidden /> : <Play className="size-5" aria-hidden />}
           {t("translatePlayIn", { lang: uiLang === "hi" ? info.native : info.name })}
@@ -662,29 +699,6 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
               session.kind === "short" ? "mx-auto aspect-[9/16] w-full max-w-xs" : "aspect-video w-full"
             }`}
           />
-
-          <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 rounded-lg border bg-card px-3 py-2">
-            <div role="group" aria-label={t("speed")} className="flex min-w-0 flex-wrap items-center gap-1">
-              <span className="mr-1 text-xs font-semibold text-muted-foreground">{t("speed")}</span>
-              {SPEEDS.map((s) => (
-                <button
-                  key={s}
-                  type="button"
-                  aria-pressed={rate === s}
-                  onClick={() => setRate(s)}
-                  className={`rounded-full border px-2.5 py-1 text-xs font-medium ${
-                    rate === s ? "border-primary bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  {s}x
-                </button>
-              ))}
-            </div>
-            <label className="flex shrink-0 items-center gap-2 text-xs font-semibold">
-              {t("originalAudio")}
-              <Switch checked={originalAudio} onCheckedChange={setOriginalAudio} />
-            </label>
-          </div>
 
           <div className="rounded-lg bg-muted px-3 py-2 text-sm" aria-live="polite">
             <span>{cached ? t("fromCache") : allDone ? t("allDone") : t("progress", { done, total })}</span>

@@ -36,3 +36,6 @@ use the editor.
 - Hindi voice uses the device voice via `HindiSpeaker` in `src/lib/speech.ts`; the YouTube player stays muted and its clock drives which piece is spoken. Why: free, unlimited voice-over that stays in step with the video.
 - Lectures and the API key live in localStorage (`src/lib/saved.ts`), read only in effects or handlers. Why: owner asked for on-device storage; SSR has no localStorage.
 - All visible text goes through `src/lib/i18n.tsx` with an English and a Hindi string. Why: the app is bilingual.
+- Voice, speed, original-sound and target-language choices live in `SettingsProvider` (`src/lib/settings-context.tsx`), edited in `SettingsPanel` and read by `Studio`. Why: the Settings panel sits in the header, outside the studio.
+- The public gallery is read only through `src/lib/feed.server.ts` (admin client) and shaped by the pure `buildFeed` in `src/lib/feed.ts`; never open `library_items` or `profiles` to other users with a policy. Why: cards must not leak owner ids, storage paths or private items.
+- Another creator's public upload is played through its item id (`openPublicUpload`, `preparePublicUpload`), never by handing the browser its storage path. Why: the videos storage stays private.
