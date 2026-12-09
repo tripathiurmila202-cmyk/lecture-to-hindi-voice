@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useQueryClient } from "@tanstack/react-query";
-import { Download, Globe, Link2, Loader2, Lock, Play, Upload, Volume2 } from "lucide-react";
+import { ClipboardPaste, Download, Globe, Link2, Loader2, Lock, Play, Upload, Volume2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
@@ -19,7 +19,7 @@ import { type VoiceChoice } from "@/lib/settings";
 import { useSettings } from "@/lib/settings-context";
 import { DeviceSpeaker, PremiumSpeaker, type Speaker } from "@/lib/speakers";
 import { unlockSpeech } from "@/lib/speech";
-import { dubPiece, loadTranslation, prepareLink, prepareUpload, translatePiece } from "@/lib/studio.functions";
+import { dubPiece, loadTranslation, prepareLink, preparePasted, prepareUpload, translatePiece } from "@/lib/studio.functions";
 import { joinWavs } from "@/lib/wav";
 
 type Kind = "video" | "short";
@@ -61,6 +61,8 @@ export interface StudioPreset {
 }
 
 const MAX_UPLOAD = 50 * 1024 * 1024;
+const MIN_PASTE = 20;
+const MAX_PASTE = 200_000;
 const PREPARE_ERRORS: Record<string, StringKey> = {
   key: "errKey",
   needKey: "needKey",
@@ -77,6 +79,7 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
   const { voice, prefs, update } = useSettings();
   const { target, rate, originalAudio } = prefs;
   const prepLink = useServerFn(prepareLink);
+  const prepPasted = useServerFn(preparePasted);
   const prepUpload = useServerFn(prepareUpload);
   const prepPublic = useServerFn(preparePublicUpload);
   const openPublic = useServerFn(openPublicUpload);
@@ -95,6 +98,9 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
   const [chunks, setChunks] = useState<Chunk[]>([]);
   const [busy, setBusy] = useState<"upload" | "fetch" | null>(null);
   const [message, setMessage] = useState<StringKey | null>(null);
+  /** Shown when a link's words could not be read automatically. */
+  const [pasteOffer, setPasteOffer] = useState(false);
+  const [pasteText, setPasteText] = useState("");
   const [voiceNote, setVoiceNote] = useState<StringKey | null>(null);
   const [cached, setCached] = useState(false);
   const [stalled, setStalled] = useState(false);
@@ -140,6 +146,7 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
     } else {
       setMode("link");
       setLink(preset.url ?? "");
+      setPasteOffer(false);
     }
   }, [preset, update]);
 
@@ -254,7 +261,8 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [voice]);
 
-  const start = async () => {
+  /** `pasted` is the script the visitor typed in when the link's words could not be read. */
+  const start = async (pasted?: string) => {
     setMessage(null);
     let source: Source | null = null;
     if (mode === "link") {
@@ -328,8 +336,11 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
       const src = source;
       setBusy("fetch");
       const apiKey = window.localStorage.getItem(API_KEY_STORAGE)?.trim() || undefined;
+      const linked = src.type === "youtube" ? ({ type: "youtube", videoId: src.videoId } as const) : src.type === "link" ? ({ type: "link", url: src.url } as const) : null;
       const ask = (jobId?: string) =>
-        src.type === "upload"
+        pasted && linked
+          ? prepPasted({ data: { source: linked, text: pasted } })
+          : src.type === "upload"
           ? src.publicId
             ? prepPublic({ data: { id: src.publicId, apiKey, jobId } })
             : prepUpload({ data: { path: src.path, apiKey, jobId } })
@@ -348,9 +359,14 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
       }
       if (run !== runRef.current) return;
       if (res.status !== "ready") {
-        return setMessage(res.status === "error" ? (PREPARE_ERRORS[res.code] ?? "errFailed") : "errFailed");
+        // A link can still be played: the visitor pastes its words instead.
+        if (linked) setPasteOffer(true);
+        const code = res.status === "error" ? res.code : "failed";
+        return setMessage(linked && !pasted && code === "needKey" ? "pasteOffer" : (PREPARE_ERRORS[code] ?? "errFailed"));
       }
       if (!res.pieces.length) return setMessage("errNone");
+      setPasteOffer(false);
+      setPasteText("");
 
       const saved = await loadSaved({ data: { videoKey: res.videoKey, lang } });
       if (run !== runRef.current) return;
@@ -589,6 +605,8 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
               placeholder={t("linkPlaceholder")}
               onChange={(e) => {
                 setLink(e.target.value);
+                setPasteOffer(false);
+                setMessage(null);
                 setVisibility((v) => v ?? false);
               }}
               className="h-11"
@@ -686,9 +704,43 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
       )}
 
       {message && (
-        <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+        <p
+          role={message === "pasteOffer" ? "status" : "alert"}
+          className={`rounded-lg border px-3 py-2 text-sm ${
+            message === "pasteOffer" ? "border-accent bg-accent/20" : "border-destructive/30 bg-destructive/10 text-destructive"
+          }`}
+        >
           {t(message)}
         </p>
+      )}
+
+      {pasteOffer && mode === "link" && (
+        <form
+          className="space-y-2 rounded-xl border bg-card p-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void start(pasteText.trim());
+          }}
+        >
+          <label htmlFor="paste-script" className="flex items-center gap-1.5 text-sm font-semibold">
+            <ClipboardPaste className="size-4 shrink-0 text-accent-strong" aria-hidden />
+            {t("pasteLabel")}
+          </label>
+          <textarea
+            id="paste-script"
+            value={pasteText}
+            maxLength={MAX_PASTE}
+            rows={6}
+            placeholder={t("pastePlaceholder")}
+            onChange={(e) => setPasteText(e.target.value)}
+            className="w-full rounded-md border border-input bg-background px-3 py-2 text-base leading-relaxed"
+          />
+          <p className="text-xs text-muted-foreground">{t("pasteHelp")}</p>
+          <Button type="submit" className="h-11 w-full" disabled={busy !== null || pasteText.trim().length < MIN_PASTE}>
+            {busy ? <Loader2 className="size-4 animate-spin" aria-hidden /> : <Play className="size-4" aria-hidden />}
+            {t("translatePlayIn", { lang: uiLang === "hi" ? info.native : info.name })}
+          </Button>
+        </form>
       )}
 
       {session && (

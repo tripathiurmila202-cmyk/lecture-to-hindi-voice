@@ -1,6 +1,7 @@
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import { chunkSegments, chunkText } from "./chunking";
 import { language, type LangCode } from "./languages";
+import { parsePasted } from "./transcript";
 import { translateTo } from "./translate.server";
 import { pcmToWav } from "./wav";
 
@@ -49,16 +50,35 @@ async function readTranscript(videoKey: string): Promise<Piece[] | null> {
   return data ? (data.pieces as unknown as Piece[]) : null;
 }
 
-/** Returns the saved script for a video, or gets it from Supadata with the visitor's key and saves it. */
+async function saveTranscript(videoKey: string, pieces: Piece[], lang: string): Promise<void> {
+  const { error } = await supabaseAdmin.from("transcripts").upsert(
+    { video_key: videoKey, source_lang: lang, timed: pieces[0]?.start !== -1, pieces: pieces as never },
+    { onConflict: "video_key", ignoreDuplicates: true },
+  );
+  if (error) console.error("saving transcript failed", error.message);
+}
+
+/**
+ * Returns the script for a video: the saved one, else one read without a key (`free`),
+ * else from Supadata with the visitor's optional key. Whatever is found is saved for everyone.
+ */
 export async function prepare(
   videoKey: string,
   mediaUrl: () => Promise<string | null>,
   apiKey: string | undefined,
   jobId: string | undefined,
+  free?: () => Promise<{ pieces: Piece[]; lang: string } | null>,
 ): Promise<PrepareResult> {
   try {
     const cached = await readTranscript(videoKey);
     if (cached) return { status: "ready", videoKey, pieces: cached, cached: true };
+    if (free && !jobId) {
+      const found = await free();
+      if (found?.pieces.length) {
+        await saveTranscript(videoKey, found.pieces, found.lang);
+        return { status: "ready", videoKey, pieces: found.pieces, cached: false };
+      }
+    }
     if (!apiKey) return { status: "error", code: "needKey" };
 
     let target = `${SUPADATA}/${jobId ?? ""}`;
@@ -83,19 +103,29 @@ export async function prepare(
     }
     const pieces = readPieces(body);
     if (!pieces.length) return { status: "error", code: "none" };
-    const { error } = await supabaseAdmin.from("transcripts").upsert(
-      {
-        video_key: videoKey,
-        source_lang: typeof body["lang"] === "string" ? body["lang"] : "",
-        timed: pieces[0]?.start !== -1,
-        pieces: pieces as never,
-      },
-      { onConflict: "video_key", ignoreDuplicates: true },
-    );
-    if (error) console.error("saving transcript failed", error.message);
+    await saveTranscript(videoKey, pieces, typeof body["lang"] === "string" ? body["lang"] : "");
     return { status: "ready", videoKey, pieces, cached: false };
   } catch (err) {
     console.error("prepare failed", err);
+    return { status: "error", code: "failed" };
+  }
+}
+
+/**
+ * Saves a script the visitor pasted for a video. Its key includes a fingerprint of the pasted
+ * words, so a pasted script can never replace the script other people get for that video.
+ */
+export async function preparePastedScript(baseKey: string, text: string): Promise<PrepareResult> {
+  try {
+    const pieces = parsePasted(text);
+    if (!pieces.length) return { status: "error", code: "none" };
+    const videoKey = `${baseKey}:p:${await sha256(JSON.stringify(pieces))}`;
+    const cached = await readTranscript(videoKey);
+    if (cached) return { status: "ready", videoKey, pieces: cached, cached: true };
+    await saveTranscript(videoKey, pieces, "");
+    return { status: "ready", videoKey, pieces, cached: false };
+  } catch (err) {
+    console.error("preparePastedScript failed", err);
     return { status: "error", code: "failed" };
   }
 }

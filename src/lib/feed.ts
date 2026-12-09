@@ -65,7 +65,7 @@ export function buildFeed(rows: FeedRow[], profiles: FeedProfile[], q: string, l
       source,
       title: r.title,
       url: source === "upload" ? null : r.url,
-      thumb: r.video_key.startsWith("yt:") ? `https://i.ytimg.com/vi/${r.video_key.slice(3)}/hqdefault.jpg` : null,
+      thumb: r.video_key.startsWith("yt:") ? `https://i.ytimg.com/vi/${r.video_key.slice(3, 14)}/hqdefault.jpg` : null,
       creator: person?.display_name.trim() ?? "",
       photo: person?.avatar_url ?? null,
       langs: [r.target_lang],

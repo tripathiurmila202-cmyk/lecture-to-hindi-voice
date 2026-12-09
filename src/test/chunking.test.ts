@@ -37,3 +37,26 @@ describe("lecture chunking", () => {
     expect(youtubeId("https://example.com")).toBeNull();
   });
 });
+
+import { captionSegments, parsePasted } from "@/lib/transcript";
+
+describe("pasted transcript", () => {
+  it("keeps the time marks of a transcript copied from YouTube", () => {
+    const pieces = parsePasted("0:00\nthis is a three\n0:04\nsloppily written\n1:05:10\nthe end");
+    expect(pieces[0]).toEqual({ text: "this is a three sloppily written the end", start: 0 });
+    expect(parsePasted(`0:00 first ${"a".repeat(490)}\n1:05 second part`).map((p) => p.start)).toEqual([0, 65]);
+  });
+
+  it("splits plain text into pieces of at most 500 characters without timings", () => {
+    const pieces = parsePasted("Hello class. ".repeat(100));
+    expect(pieces.length).toBeGreaterThan(1);
+    expect(pieces.every((p) => p.start === -1 && p.text.length <= 500)).toBe(true);
+  });
+});
+
+describe("YouTube caption file", () => {
+  it("reads each line with its start time and skips empty ones", () => {
+    const body = { events: [{ tStartMs: 1500, segs: [{ utf8: "hello " }, { utf8: "class" }] }, { tStartMs: 3000, segs: [{ utf8: "\n" }] }, { id: 1 }] };
+    expect(captionSegments(body)).toEqual([{ text: "hello class", start: 1.5 }]);
+  });
+});

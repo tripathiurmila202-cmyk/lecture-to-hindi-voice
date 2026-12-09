@@ -6,6 +6,7 @@ import {
   dubPieceOf,
   dubText,
   prepare,
+  preparePastedScript,
   savedTranslation,
   sha256,
   signedVideoUrl,
@@ -13,6 +14,7 @@ import {
   type DubResult,
   type PrepareResult,
 } from "./studio.server";
+import { youtubeCaptions } from "./youtube-captions.server";
 
 const apiKey = z.string().min(1).max(300).optional();
 const jobId = z
@@ -25,27 +27,33 @@ const voice = z.enum(PREMIUM_VOICES);
 const idx = z.number().int().min(0).max(5000);
 const UPLOAD_PATH = /^[0-9a-f-]{36}\/[0-9a-f-]{36}\.[a-z0-9]{2,5}$/;
 
-/** Gets the script of a YouTube video or a direct video link: from the shared cache, else from Supadata. */
+const linkSource = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("youtube"), videoId: z.string().regex(/^[A-Za-z0-9_-]{11}$/) }),
+  z.object({ type: z.literal("link"), url: z.string().url().startsWith("https://").max(1000) }),
+]);
+
+/**
+ * Gets the script of a YouTube video or a direct video link: from the shared cache, else (YouTube)
+ * from the video's own captions without a key, else from Supadata when the visitor saved a key.
+ */
 export const prepareLink = createServerFn({ method: "POST" })
-  .inputValidator((d) =>
-    z
-      .object({
-        source: z.discriminatedUnion("type", [
-          z.object({ type: z.literal("youtube"), videoId: z.string().regex(/^[A-Za-z0-9_-]{11}$/) }),
-          z.object({ type: z.literal("link"), url: z.string().url().startsWith("https://").max(1000) }),
-        ]),
-        apiKey,
-        jobId,
-      })
-      .parse(d),
-  )
+  .inputValidator((d) => z.object({ source: linkSource, apiKey, jobId }).parse(d))
   .handler(async ({ data }): Promise<PrepareResult> => {
     const { source } = data;
     if (source.type === "youtube") {
       const url = `https://www.youtube.com/watch?v=${source.videoId}`;
-      return prepare(`yt:${source.videoId}`, async () => url, data.apiKey, data.jobId);
+      return prepare(`yt:${source.videoId}`, async () => url, data.apiKey, data.jobId, () => youtubeCaptions(source.videoId));
     }
     return prepare(`url:${await sha256(source.url)}`, async () => source.url, data.apiKey, data.jobId);
+  });
+
+/** Uses a script the visitor pasted, for a video whose words could not be read automatically. */
+export const preparePasted = createServerFn({ method: "POST" })
+  .inputValidator((d) => z.object({ source: linkSource, text: z.string().trim().min(20).max(200_000) }).parse(d))
+  .handler(async ({ data }): Promise<PrepareResult> => {
+    const { source } = data;
+    const base = source.type === "youtube" ? `yt:${source.videoId}` : `url:${await sha256(source.url)}`;
+    return preparePastedScript(base, data.text);
   });
 
 /** Gets the script of a file the signed-in user uploaded. */

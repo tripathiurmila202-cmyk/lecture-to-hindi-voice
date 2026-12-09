@@ -39,3 +39,6 @@ use the editor.
 - Voice, speed, original-sound and target-language choices live in `SettingsProvider` (`src/lib/settings-context.tsx`), edited in `SettingsPanel` and read by `Studio`. Why: the Settings panel sits in the header, outside the studio.
 - The public gallery is read only through `src/lib/feed.server.ts` (admin client) and shaped by the pure `buildFeed` in `src/lib/feed.ts`; never open `library_items` or `profiles` to other users with a policy. Why: cards must not leak owner ids, storage paths or private items.
 - Another creator's public upload is played through its item id (`openPublicUpload`, `preparePublicUpload`), never by handing the browser its storage path. Why: the videos storage stays private.
+- A link's script comes from, in order: the shared cache, YouTube's own captions read key-free on the server (`youtube-captions.server.ts`), Supadata when the visitor saved a key, then a script the visitor pastes (`preparePasted`). Why: the Supadata key is optional and no link may dead-end.
+- Never read YouTube through a public CORS proxy or from the browser. Why: YouTube blocks cross-origin reads and shared proxies are unreliable and see every request.
+- A pasted script is saved under `<video key>:p:<hash of its pieces>`, never under the plain video key. Why: visitors must not be able to replace the script everyone else gets for a video.
