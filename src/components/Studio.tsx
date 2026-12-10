@@ -12,7 +12,7 @@ import { useAuth } from "@/lib/auth";
 import { youtubeId } from "@/lib/chunking";
 import { useLang, type StringKey } from "@/lib/i18n";
 import { LANGUAGES, language, type LangCode } from "@/lib/languages";
-import { createFilePlayer, createYouTubePlayer, type LecturePlayer } from "@/lib/players";
+import { createFilePlayer, createTextPlayer, createYouTubePlayer, type LecturePlayer } from "@/lib/players";
 import { API_KEY_STORAGE, type SavedLecture } from "@/lib/saved";
 import { openPublicUpload, preparePublicUpload } from "@/lib/feed.functions";
 import { type VoiceChoice } from "@/lib/settings";
@@ -25,7 +25,7 @@ import { joinWavs } from "@/lib/wav";
 type Kind = "video" | "short";
 type Source =
   | { type: "youtube"; videoId: string; url: string }
-  | { type: "link"; url: string }
+  | { type: "link"; url: string; /** Where the video plays from; null when only its words can be read aloud. */ playUrl: string | null }
   | { type: "upload"; path: string; playUrl: string; title: string; /** Set when it is another creator's public upload. */ publicId?: string };
 
 interface Chunk {
@@ -101,6 +101,7 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
   /** Shown when a link's words could not be read automatically. */
   const [pasteOffer, setPasteOffer] = useState(false);
   const [pasteText, setPasteText] = useState("");
+  const [details, setDetails] = useState<{ title: string; channel: string; thumbnail: string | null } | null>(null);
   const [voiceNote, setVoiceNote] = useState<StringKey | null>(null);
   const [cached, setCached] = useState(false);
   const [stalled, setStalled] = useState(false);
@@ -124,6 +125,8 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
   const objectUrlRef = useRef<string | null>(null);
   const userIdRef = useRef<string | undefined>(undefined);
   userIdRef.current = user?.id;
+  const tRef = useRef(t);
+  tRef.current = t;
   const onSaveRef = useRef(onSave);
   onSaveRef.current = onSave;
   rateRef.current = rate;
@@ -267,9 +270,10 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
     let source: Source | null = null;
     if (mode === "link") {
       const id = youtubeId(link);
-      const url = link.trim();
+      // Any public web address works; one typed without "https://" gets it added.
+      const url = link.trim().replace(/^(?:http:\/\/)?(?![a-z][a-z0-9+.-]*:)/i, "https://");
       if (id) source = { type: "youtube", videoId: id, url: `https://www.youtube.com/watch?v=${id}` };
-      else if (/^https:\/\/[^\s/]+\.[^\s/]+/.test(url) && url.length <= 1000) source = { type: "link", url };
+      else if (/^https:\/\/[^\s/]+\.[^\s/]+/.test(url) && url.length <= 1000) source = { type: "link", url, playUrl: null };
       else return setMessage("badLink");
     } else {
       if (!file && !stored) return;
@@ -281,7 +285,7 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
     speakerRef.current?.cancel();
     const run = ++runRef.current;
     const lang = target;
-    const pickedKind: Kind = /\/shorts\//.test(link) && mode === "link" ? "short" : kind;
+    const pickedKind: Kind = /\/(shorts|reels?)\//.test(link) && mode === "link" ? "short" : kind;
     speakerRef.current = buildSpeaker(voice, lang, run);
     sessionRef.current = null;
     metaRef.current = { createdAt: Date.now(), title: "" };
@@ -297,6 +301,7 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
     setCached(false);
     setVoiceNote(null);
     setDownload(null);
+    setDetails(null);
 
     try {
       if (!source) {
@@ -352,16 +357,20 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
               },
             });
       let res = await ask();
+      let media = res.status === "error" ? undefined : res.media;
       for (let tries = 0; res.status === "pending" && tries < 150; tries++) {
         await wait(2500);
         if (run !== runRef.current) return;
         res = await ask(res.jobId);
+        if (res.status !== "error") media = res.media ?? media;
       }
       if (run !== runRef.current) return;
       if (res.status !== "ready") {
         // A link can still be played: the visitor pastes its words instead.
         if (linked) setPasteOffer(true);
         const code = res.status === "error" ? res.code : "failed";
+        // A link that is private, blocked or silent: guide the visitor to paste its words or upload the file.
+        if (src.type === "link" && code !== "key" && code !== "limit") return setMessage("linkBlocked");
         return setMessage(linked && !pasted && code === "needKey" ? "pasteOffer" : (PREPARE_ERRORS[code] ?? "errFailed"));
       }
       if (!res.pieces.length) return setMessage("errNone");
@@ -373,7 +382,12 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
       const known = new Map(saved.pieces.map((p) => [p.idx, p.text]));
       const pieces: Chunk[] = res.pieces.map((p, i) => ({ text: p.text, start: p.start, out: known.get(i) ?? null }));
       timedRef.current = pieces[0]?.start !== -1;
-      const next: Session = { run, source: src, kind: pickedKind, lang, videoKey: res.videoKey, isPublic: visibility };
+      if (media?.title) {
+        metaRef.current.title = media.title;
+        setDetails({ title: media.title, channel: media.channel, thumbnail: media.thumbnail });
+      }
+      const played: Source = src.type === "link" ? { ...src, playUrl: media?.playUrl ?? null } : src;
+      const next: Session = { run, source: played, kind: pickedKind, lang, videoKey: res.videoKey, isPublic: visibility };
       sessionRef.current = next;
       setAll(pieces);
       setCached(pieces.every((p) => p.out !== null));
@@ -397,6 +411,15 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
     const applied = { rate: 1, audio: false };
     const fail = () => {
       if (cancelled) return;
+      // A link whose video will not play here is still read aloud from its words.
+      if (session.source.type === "link" && session.source.playUrl) {
+        const next: Session = { ...session, source: { ...session.source, playUrl: null } };
+        sessionRef.current = next;
+        heldRef.current = null;
+        spokenRef.current = -1;
+        setHolding(false);
+        return setSession(next);
+      }
       runRef.current++;
       speakerRef.current?.cancel();
       setMessage(session.source.type === "youtube" ? "errVideo" : "errPlay");
@@ -408,8 +431,12 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
         if (cancelled) p.destroy();
         else player = p;
       });
+    } else if (source.playUrl) {
+      player = createFilePlayer(mount, source.playUrl, fail);
     } else {
-      player = createFilePlayer(mount, source.type === "upload" ? source.playUrl : source.url, fail);
+      const chars = chunksRef.current.reduce((n, c) => n + c.text.length, 0);
+      const say = tRef.current;
+      player = createTextPlayer(mount, chars, { play: say("textPlay"), pause: say("textPause"), note: say("readingAloud") });
     }
 
     const hold = (kind: "wait" | "speech", p: LecturePlayer) => {
@@ -470,6 +497,14 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
       if (i + 1 < list.length) speaker.prepare(i + 1);
       const ready = list[i]?.out != null && speaker.isReady(i);
 
+      if (heldRef.current && p.userPaused?.()) {
+        // Paused by the person while the app was holding for the voice: stop the voice too.
+        speaker.cancel();
+        spokenRef.current = -1;
+        heldRef.current = null;
+        setHolding(false);
+        return;
+      }
       if (heldRef.current) {
         if (state === "playing") {
           heldRef.current = null;
@@ -705,12 +740,18 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
 
       {message && (
         <p
-          role={message === "pasteOffer" ? "status" : "alert"}
+          role={message === "pasteOffer" || message === "linkBlocked" ? "status" : "alert"}
           className={`rounded-lg border px-3 py-2 text-sm ${
-            message === "pasteOffer" ? "border-accent bg-accent/20" : "border-destructive/30 bg-destructive/10 text-destructive"
+            message === "pasteOffer" || message === "linkBlocked" ? "border-accent bg-accent/20" : "border-destructive/30 bg-destructive/10 text-destructive"
           }`}
         >
           {t(message)}
+          {message === "linkBlocked" && (
+            <Button type="button" size="sm" variant="outline" className="mt-2 flex" onClick={() => { setMode("upload"); setMessage(null); }}>
+              <Upload className="size-4" aria-hidden />
+              {t("srcUpload")}
+            </Button>
+          )}
         </p>
       )}
 
@@ -748,9 +789,27 @@ export function Studio({ onSave, preset }: { onSave: (l: SavedLecture) => void; 
           <div
             ref={mountRef}
             className={`overflow-hidden rounded-xl bg-foreground [&>iframe]:size-full ${
-              session.kind === "short" ? "mx-auto aspect-[9/16] w-full max-w-xs" : "aspect-video w-full"
+              session.source.type === "link" && !session.source.playUrl
+                ? "min-h-20 w-full border"
+                : session.kind === "short"
+                  ? "mx-auto aspect-[9/16] w-full max-w-xs"
+                  : "aspect-video w-full"
             }`}
           />
+
+          {details && (
+            <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-3">
+              {details.thumbnail ? (
+                <img src={details.thumbnail} alt="" width={96} height={54} loading="lazy" className="h-[54px] w-24 shrink-0 rounded-md bg-muted object-cover" />
+              ) : (
+                <span className="size-0" />
+              )}
+              <div className="min-w-0">
+                <p className="truncate text-sm font-semibold">{details.title}</p>
+                {details.channel && <p className="truncate text-xs text-muted-foreground">{details.channel}</p>}
+              </div>
+            </div>
+          )}
 
           <div className="rounded-lg bg-muted px-3 py-2 text-sm" aria-live="polite">
             <span>{cached ? t("fromCache") : allDone ? t("allDone") : t("progress", { done, total })}</span>

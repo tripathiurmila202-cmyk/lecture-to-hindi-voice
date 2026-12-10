@@ -11,6 +11,8 @@ export interface LecturePlayer {
   /** Lets the original sound through quietly, or mutes it. */
   setOriginalAudio(on: boolean): void;
   setRate(rate: number): void;
+  /** True while the person, not the app, has paused. Only players that can tell the two apart have it. */
+  userPaused?(): boolean;
   destroy(): void;
 }
 
@@ -85,5 +87,76 @@ export function createFilePlayer(mount: HTMLElement, src: string, onError: () =>
       v.load();
       v.remove();
     },
+  };
+}
+
+/**
+ * For a link with words but no video to show: a clock with a Play / Pause button. It runs ahead
+ * of the voice, so the app holds it at each piece and the reading stays continuous.
+ */
+export function createTextPlayer(
+  mount: HTMLElement,
+  chars: number,
+  labels: { play: string; pause: string; note: string },
+): LecturePlayer {
+  const total = Math.max(5, chars / 25);
+  let at = 0;
+  let held = false;
+  let paused = false;
+  let rate = 1;
+  let last = performance.now();
+  const sync = () => {
+    const now = performance.now();
+    if (!held && !paused) at = Math.min(total, at + ((now - last) / 1000) * rate);
+    last = now;
+  };
+
+  const box = document.createElement("div");
+  box.className = "grid size-full grid-cols-[auto_minmax(0,1fr)] items-center gap-3 bg-card p-3 text-card-foreground";
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "rounded-full bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground";
+  const note = document.createElement("p");
+  note.className = "min-w-0 text-sm text-muted-foreground";
+  note.textContent = labels.note;
+  const draw = () => {
+    button.textContent = paused || at >= total ? labels.play : labels.pause;
+  };
+  button.addEventListener("click", () => {
+    sync();
+    if (at >= total) {
+      at = 0;
+      paused = false;
+    } else paused = !paused;
+    draw();
+  });
+  draw();
+  box.append(button, note);
+  mount.appendChild(box);
+
+  return {
+    time: () => (sync(), at),
+    duration: () => total,
+    state: () => {
+      sync();
+      if (at >= total) draw();
+      return paused ? "paused" : at >= total || held ? "other" : "playing";
+    },
+    title: () => "",
+    play: () => {
+      sync();
+      held = false;
+    },
+    pause: () => {
+      sync();
+      held = true;
+    },
+    setOriginalAudio: () => undefined,
+    setRate: (r) => {
+      sync();
+      rate = r;
+    },
+    userPaused: () => paused,
+    destroy: () => box.remove(),
   };
 }

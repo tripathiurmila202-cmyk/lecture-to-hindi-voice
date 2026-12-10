@@ -14,9 +14,18 @@ export interface Piece {
   start: number;
 }
 
+/** What the studio shows for a link: where its video plays from (null: none), and its details. */
+export interface LinkMedia {
+  playUrl: string | null;
+  title: string;
+  /** The channel, or the website the link is on. */
+  channel: string;
+  thumbnail: string | null;
+}
+
 export type PrepareResult =
-  | { status: "ready"; videoKey: string; pieces: Piece[]; cached: boolean }
-  | { status: "pending"; jobId: string }
+  | { status: "ready"; videoKey: string; pieces: Piece[]; cached: boolean; media?: LinkMedia }
+  | { status: "pending"; jobId: string; media?: LinkMedia }
   | { status: "error"; code: "key" | "needKey" | "limit" | "none" | "failed" };
 
 const SUPADATA = "https://api.supadata.ai/v1/transcript";
@@ -60,7 +69,7 @@ async function saveTranscript(videoKey: string, pieces: Piece[], lang: string): 
 
 /**
  * Returns the script for a video: the saved one, else one read without a key (`free`),
- * else from Supadata with the visitor's optional key. Whatever is found is saved for everyone.
+ * else from Supadata with the visitor's optional key or the owner's hidden one. Whatever is found is saved for everyone.
  */
 export async function prepare(
   videoKey: string,
@@ -79,7 +88,10 @@ export async function prepare(
         return { status: "ready", videoKey, pieces: found.pieces, cached: false };
       }
     }
-    if (!apiKey) return { status: "error", code: "needKey" };
+    // The visitor's own key comes first; otherwise the owner's key, which never leaves the server.
+    const ownerKey = apiKey ? undefined : process.env["SUPADATA_API_KEY"];
+    const key = apiKey ?? ownerKey;
+    if (!key) return { status: "error", code: "needKey" };
 
     let target = `${SUPADATA}/${jobId ?? ""}`;
     if (!jobId) {
@@ -87,9 +99,15 @@ export async function prepare(
       if (!url) return { status: "error", code: "none" };
       target = `${SUPADATA}?url=${encodeURIComponent(url)}&text=false&mode=auto`;
     }
-    const res = await fetch(target, { headers: { "x-api-key": apiKey }, signal: AbortSignal.timeout(25_000) });
-    if (res.status === 401 || res.status === 403) return { status: "error", code: "key" };
-    if (res.status === 402 || res.status === 429) return { status: "error", code: "limit" };
+    const res = await fetch(target, { headers: { "x-api-key": key }, signal: AbortSignal.timeout(25_000) });
+    if ([401, 402, 403, 429].includes(res.status)) {
+      // A problem with the owner's key is not the visitor's to fix: they get the paste box instead.
+      if (ownerKey) {
+        console.error("owner Supadata key refused", res.status);
+        return { status: "error", code: "needKey" };
+      }
+      return { status: "error", code: res.status === 401 || res.status === 403 ? "key" : "limit" };
+    }
     if (res.status === 404 || res.status === 206) return { status: "error", code: "none" };
     if (!res.ok) {
       console.error("Supadata error", res.status, (await res.text()).slice(0, 300));

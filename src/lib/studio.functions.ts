@@ -14,7 +14,9 @@ import {
   type DubResult,
   type PrepareResult,
 } from "./studio.server";
+import { inspectLink, prepareWebLink } from "./web-link.server";
 import { youtubeCaptions } from "./youtube-captions.server";
+import { youtubeMeta } from "./youtube-meta.server";
 
 const apiKey = z.string().min(1).max(300).optional();
 const jobId = z
@@ -33,8 +35,8 @@ const linkSource = z.discriminatedUnion("type", [
 ]);
 
 /**
- * Gets the script of a YouTube video or a direct video link: from the shared cache, else (YouTube)
- * from the video's own captions without a key, else from Supadata when the visitor saved a key.
+ * Gets the script of a YouTube video, a video file link or any public page: from the shared cache,
+ * else (YouTube) the video's own captions, else Supadata, else (pages) the page's readable text.
  */
 export const prepareLink = createServerFn({ method: "POST" })
   .inputValidator((d) => z.object({ source: linkSource, apiKey, jobId }).parse(d))
@@ -42,9 +44,13 @@ export const prepareLink = createServerFn({ method: "POST" })
     const { source } = data;
     if (source.type === "youtube") {
       const url = `https://www.youtube.com/watch?v=${source.videoId}`;
-      return prepare(`yt:${source.videoId}`, async () => url, data.apiKey, data.jobId, () => youtubeCaptions(source.videoId));
+      const [res, media] = await Promise.all([
+        prepare(`yt:${source.videoId}`, async () => url, data.apiKey, data.jobId, () => youtubeCaptions(source.videoId)),
+        data.jobId ? null : youtubeMeta(source.videoId),
+      ]);
+      return media && res.status !== "error" ? { ...res, media } : res;
     }
-    return prepare(`url:${await sha256(source.url)}`, async () => source.url, data.apiKey, data.jobId);
+    return prepareWebLink(source.url, data.apiKey, data.jobId);
   });
 
 /** Uses a script the visitor pasted, for a video whose words could not be read automatically. */
@@ -53,7 +59,11 @@ export const preparePasted = createServerFn({ method: "POST" })
   .handler(async ({ data }): Promise<PrepareResult> => {
     const { source } = data;
     const base = source.type === "youtube" ? `yt:${source.videoId}` : `url:${await sha256(source.url)}`;
-    return preparePastedScript(base, data.text);
+    const [res, media] = await Promise.all([
+      preparePastedScript(base, data.text),
+      source.type === "youtube" ? youtubeMeta(source.videoId) : inspectLink(source.url).then((info) => info.media),
+    ]);
+    return media && res.status !== "error" ? { ...res, media } : res;
   });
 
 /** Gets the script of a file the signed-in user uploaded. */
